@@ -18,8 +18,8 @@ func (s *Server) handleOpenAPIJSON(w http.ResponseWriter, r *http.Request) {
 		"openapi": "3.0.3",
 		"info": map[string]any{
 			"title":       "S3 Stream Gateway API",
-			"version":     "2.2.0",
-			"description": "面向 SeaweedFS S3 业务方的极简多租户流媒体接入网关：支持 H.264 / H.265 (HEVC) / 无损 Remux，以及自由选择 {original(原画), 1080p, 720p, 360p} 分辨率组合。管理接口携带自有 S3 AK/SK（由 SeaweedFS IAM 校验桶权限），终端播放走短期 Presigned GET 或无状态 AES-256-GCM 加密令牌。",
+			"version":     "3.0.0",
+			"description": "面向 SeaweedFS S3 业务方的高可用多租户流媒体网关：支持 --role=api|worker|all 解耦部署（PostgreSQL FOR UPDATE SKIP LOCKED 分布式任务队列 + 心跳租约自动故障转移 + 无状态 API 多活）、H.264 / H.265 (HEVC) / 无损 Remux 与自由选择 {original(原画), 1080p, 720p, 360p} 分辨率组合。",
 		},
 		"servers": []map[string]any{
 			{"url": base, "description": "当前部署节点"},

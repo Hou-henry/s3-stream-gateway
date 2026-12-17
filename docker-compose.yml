@@ -1,16 +1,31 @@
 services:
-  s3-stream-gateway:
+  # 无状态 API 网关（可按需水平扩展 replicas，前置 LB 探活 /api/health）
+  gateway-api:
     build: .
-    container_name: s3-stream-gateway
     restart: unless-stopped
+    command: ["--role=api"]
     ports:
       - "8090:8090"
     env_file:
       - .env
     environment:
+      - GATEWAY_ROLE=api
       - LISTEN_ADDR=:8090
-      - DATA_DIR=/app/data
-    volumes:
-      - ./data:/app/data
+    cpus: 2
+    mem_limit: 1g
+
+  # 弹性转码 Worker（可跨物理机横向扩展，SIGTERM 优雅排空跑完当前任务再退）
+  gateway-worker:
+    build: .
+    restart: unless-stopped
+    command: ["--role=worker"]
+    stop_grace_period: 30m
+    ports:
+      - "8095:8095"
+    env_file:
+      - .env
+    environment:
+      - GATEWAY_ROLE=worker
+      - WORKER_HEALTH_ADDR=:8095
     cpus: 16
     mem_limit: 16g

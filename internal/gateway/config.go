@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,8 +15,12 @@ import (
 )
 
 type Config struct {
+	Role                 string // all | api | worker
+	NodeID               string
 	ListenAddr           string
+	WorkerHealthAddr     string
 	DataDir              string
+	DatabaseURL          string // empty -> SQLite (single-node); postgres://... -> PostgreSQL HA
 	PublicBaseURL        string
 	S3Endpoints          []string
 	S3PublicEndpoint     string
@@ -25,12 +31,29 @@ type Config struct {
 	TranscodeConcurrency int
 	FFmpegThreads        int
 	TranscodeTmpDir      string
+	JobLeaseDuration     time.Duration
+	JobHeartbeatInterval time.Duration
+	JobPollInterval      time.Duration
+	JobMaxAttempts       int
+	JobCredTTL           time.Duration
+	DrainTimeout         time.Duration
 	PlayTokenKey         [32]byte
+	HasExplicitTokenKey  bool
 }
 
-func LoadConfig() *Config {
+func LoadConfig(roleOverride string) (*Config, error) {
 	loadDotEnv(".env")
 	loadDotEnv("../.env")
+
+	role := strings.ToLower(strings.TrimSpace(roleOverride))
+	if role == "" {
+		role = strings.ToLower(strings.TrimSpace(getEnv("GATEWAY_ROLE", "all")))
+	}
+	switch role {
+	case "all", "api", "worker":
+	default:
+		return nil, fmt.Errorf("invalid GATEWAY_ROLE %q: must be one of all, api, worker", role)
+	}
 
 	endpointsRaw := getEnv("S3_ENDPOINTS", getEnv("S3_ENDPOINT", "http://10.19.1.93:8333,http://10.19.1.91:8333,http://10.19.1.92:8333"))
 	var endpoints []string
@@ -49,23 +72,40 @@ func LoadConfig() *Config {
 		publicEP = endpoints[0]
 	}
 
-	ttl, err := time.ParseDuration(getEnv("S3_PRESIGN_TTL", "2h"))
-	if err != nil || ttl <= 0 {
-		ttl = 2 * time.Hour
+	ttl := getEnvDuration("S3_PRESIGN_TTL", 2*time.Hour)
+	leaseDur := getEnvDuration("JOB_LEASE_DURATION", 45*time.Second)
+	if leaseDur < 15*time.Second {
+		leaseDur = 15 * time.Second
 	}
+	hbInterval := getEnvDuration("JOB_HEARTBEAT_INTERVAL", 10*time.Second)
+	if hbInterval < 2*time.Second {
+		hbInterval = 2 * time.Second
+	}
+	if hbInterval >= leaseDur/2 {
+		hbInterval = leaseDur / 3
+	}
+	pollInterval := getEnvDuration("JOB_POLL_INTERVAL", 1500*time.Millisecond)
+	if pollInterval < 200*time.Millisecond {
+		pollInterval = 200 * time.Millisecond
+	}
+	jobCredTTL := getEnvDuration("JOB_CRED_TTL", 6*time.Hour)
+	if jobCredTTL < 10*time.Minute {
+		jobCredTTL = 10 * time.Minute
+	}
+	drainTimeout := getEnvDuration("DRAIN_TIMEOUT", 30*time.Minute)
 
-	concurrency, err := strconv.Atoi(getEnv("TRANSCODE_CONCURRENCY", "2"))
-	if err != nil || concurrency < 1 {
-		concurrency = 2
-	}
-
-	threads, err := strconv.Atoi(getEnv("FFMPEG_THREADS", "6"))
-	if err != nil || threads < 1 {
-		threads = 6
-	}
+	concurrency := getEnvInt("TRANSCODE_CONCURRENCY", 2, 1)
+	threads := getEnvInt("FFMPEG_THREADS", 6, 1)
+	maxAttempts := getEnvInt("JOB_MAX_ATTEMPTS", 3, 1)
 
 	dataDir := getEnv("DATA_DIR", "./data")
-	_ = os.MkdirAll(dataDir, 0o755)
+	dbURL := strings.TrimSpace(getEnv("DATABASE_URL", getEnv("PG_DSN", "")))
+	if dbURL == "" {
+		if role == "api" || role == "worker" {
+			return nil, fmt.Errorf("DATABASE_URL (PostgreSQL DSN) is required when GATEWAY_ROLE=%s", role)
+		}
+		_ = os.MkdirAll(dataDir, 0o755)
+	}
 
 	derivedPrefix := strings.Trim(strings.TrimSpace(getEnv("DERIVED_PREFIX", ".stream-media")), "/")
 	if derivedPrefix == "" {
@@ -77,11 +117,28 @@ func LoadConfig() *Config {
 		_ = os.MkdirAll(tmpDir, 0o755)
 	}
 
-	key := loadOrGenerateTokenKey(dataDir, getEnv("PLAY_TOKEN_SECRET", ""))
+	envSecret := getEnv("PLAY_TOKEN_SECRET", "")
+	if envSecret == "" && (role == "api" || role == "worker") {
+		return nil, fmt.Errorf("PLAY_TOKEN_SECRET must be explicitly configured and identical across all nodes when GATEWAY_ROLE=%s", role)
+	}
+	key := loadOrGenerateTokenKey(dataDir, envSecret)
+
+	nodeID := strings.TrimSpace(getEnv("NODE_ID", getEnv("WORKER_ID", "")))
+	if nodeID == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "node"
+		}
+		nodeID = fmt.Sprintf("%s-%s-%d", role, host, os.Getpid())
+	}
 
 	return &Config{
+		Role:                 role,
+		NodeID:               nodeID,
 		ListenAddr:           getEnv("LISTEN_ADDR", ":8090"),
+		WorkerHealthAddr:     strings.TrimSpace(getEnv("WORKER_HEALTH_ADDR", "")),
 		DataDir:              dataDir,
+		DatabaseURL:          dbURL,
 		PublicBaseURL:        strings.TrimRight(strings.TrimSpace(getEnv("PUBLIC_BASE_URL", "")), "/"),
 		S3Endpoints:          endpoints,
 		S3PublicEndpoint:     publicEP,
@@ -92,18 +149,41 @@ func LoadConfig() *Config {
 		TranscodeConcurrency: concurrency,
 		FFmpegThreads:        threads,
 		TranscodeTmpDir:      tmpDir,
+		JobLeaseDuration:     leaseDur,
+		JobHeartbeatInterval: hbInterval,
+		JobPollInterval:      pollInterval,
+		JobMaxAttempts:       maxAttempts,
+		JobCredTTL:           jobCredTTL,
+		DrainTimeout:         drainTimeout,
 		PlayTokenKey:         key,
-	}
+		HasExplicitTokenKey:  envSecret != "",
+	}, nil
 }
 
 func (c *Config) DBPath() string {
 	return filepath.Join(c.DataDir, "stream_gateway.db")
 }
 
+// RedactedDatabaseURL strips credentials so DSN passwords never appear in logs or health endpoints.
+func (c *Config) RedactedDatabaseURL() string {
+	if c.DatabaseURL == "" {
+		return "sqlite://" + c.DBPath()
+	}
+	u, err := url.Parse(c.DatabaseURL)
+	if err != nil {
+		return "postgres://<redacted>"
+	}
+	if u.User != nil {
+		u.User = url.User(u.User.Username())
+	}
+	return u.String()
+}
+
 func loadOrGenerateTokenKey(dataDir, envSecret string) [32]byte {
 	if envSecret != "" {
 		return sha256.Sum256([]byte(envSecret))
 	}
+	_ = os.MkdirAll(dataDir, 0o755)
 	secretFile := filepath.Join(dataDir, ".play_token_secret")
 	if raw, err := os.ReadFile(secretFile); err == nil {
 		s := strings.TrimSpace(string(raw))
@@ -164,4 +244,28 @@ func getEnvBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return b
+}
+
+func getEnvInt(key string, fallback, minVal int) int {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < minVal {
+		return fallback
+	}
+	return n
+}
+
+func getEnvDuration(key string, fallback time.Duration) time.Duration {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
 }

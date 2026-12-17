@@ -3,9 +3,12 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,49 +17,120 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
-
-type transcodeJob struct {
-	media       *MediaRecord
-	mode        string      // "remux", "h264", "h265"
-	resolutions []string    // normalized resolution labels e.g. ["original","1080p","720p","360p"]
-	renditions  []Rendition // resolved heights & bitrates
-	ak          string      // strictly in-memory for job lifetime; never logged or stored
-	sk          string
-}
 
 type Transcoder struct {
 	cfg      *Config
 	s3f      *S3Factory
-	db       *DB
+	db       Store
+	tokens   *TokenCodec
 	encoders map[string]string // "h264" -> encoder, "h265" -> encoder
 
-	jobs chan transcodeJob
-	mu   sync.Mutex
-	busy map[string]bool
+	notifyCh   chan struct{}
+	wg         sync.WaitGroup
+	activeJobs atomic.Int32
+	draining   atomic.Bool
 }
 
-func NewTranscoder(cfg *Config, s3f *S3Factory, db *DB) *Transcoder {
-	encs := map[string]string{
-		"h264": detectFirstEncoder([]string{"h264_nvenc", "h264_videotoolbox", "h264_vaapi", "h264_qsv", "libx264"}, "libx264"),
-		"h265": detectFirstEncoder([]string{"hevc_nvenc", "hevc_videotoolbox", "hevc_vaapi", "hevc_qsv", "libx265"}, ""),
+func NewTranscoder(cfg *Config, s3f *S3Factory, db Store, tokens *TokenCodec) *Transcoder {
+	encs := map[string]string{}
+	if cfg.Role != "api" {
+		encs["h264"] = detectFirstEncoder([]string{"h264_nvenc", "h264_videotoolbox", "h264_vaapi", "h264_qsv", "libx264"}, "libx264")
+		encs["h265"] = detectFirstEncoder([]string{"hevc_nvenc", "hevc_videotoolbox", "hevc_vaapi", "hevc_qsv", "libx265"}, "")
+		log.Printf("[gateway/transcoder] role=%s node=%s encoders h264=%s h265=%s concurrency=%d ffmpeg_threads=%d lease=%s tmp=%s",
+			cfg.Role, cfg.NodeID, encs["h264"], encs["h265"], cfg.TranscodeConcurrency, cfg.FFmpegThreads, cfg.JobLeaseDuration, cfg.TranscodeTmpDir)
+	} else {
+		log.Printf("[gateway/transcoder] role=api node=%s dispatch=db-queue(%s)", cfg.Role, db.Backend())
 	}
-	log.Printf("[gateway/transcoder] encoders h264=%s h265=%s concurrency=%d ffmpeg_threads=%d tmp=%s",
-		encs["h264"], encs["h265"], cfg.TranscodeConcurrency, cfg.FFmpegThreads, cfg.TranscodeTmpDir)
 
-	t := &Transcoder{
+	return &Transcoder{
 		cfg:      cfg,
 		s3f:      s3f,
 		db:       db,
+		tokens:   tokens,
 		encoders: encs,
-		jobs:     make(chan transcodeJob, 128),
-		busy:     make(map[string]bool),
+		notifyCh: make(chan struct{}, 16),
 	}
-	for i := 0; i < cfg.TranscodeConcurrency; i++ {
-		go t.worker(i + 1)
+}
+
+func (t *Transcoder) StartWorkers(ctx context.Context) {
+	if t.cfg.Role == "api" {
+		return
 	}
-	return t
+	// Run one immediate reclaim sweep on startup for expired leases from dead workers
+	if req, fail, err := t.db.ReclaimExpiredJobs(context.Background()); err == nil && (req > 0 || fail > 0) {
+		log.Printf("[gateway/reclaim] startup sweep requeued=%d failed=%d", req, fail)
+	}
+
+	t.wg.Add(1)
+	go t.reclaimLoop(ctx)
+
+	for i := 0; i < t.cfg.TranscodeConcurrency; i++ {
+		t.wg.Add(1)
+		go t.workerLoop(ctx, i+1)
+	}
+}
+
+func (t *Transcoder) WaitDrain(timeout time.Duration) error {
+	t.draining.Store(true)
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("worker drain timed out after %s with %d active jobs", timeout, t.activeJobs.Load())
+	}
+}
+
+func (t *Transcoder) ActiveJobs() int { return int(t.activeJobs.Load()) }
+func (t *Transcoder) IsDraining() bool { return t.draining.Load() }
+
+func (t *Transcoder) WorkerHealthHandler() http.Handler {
+	mux := http.NewServeMux()
+	h := func(w http.ResponseWriter, r *http.Request) {
+		dbOK := t.db.Ping(r.Context()) == nil
+		qStats, _ := t.db.QueueStats(r.Context())
+		draining := t.draining.Load()
+		code := http.StatusOK
+		status := "ok"
+		if !dbOK {
+			code = http.StatusServiceUnavailable
+			status = "db_unavailable"
+		} else if draining {
+			code = http.StatusServiceUnavailable
+			status = "draining"
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":                status,
+			"service":               "s3-stream-gateway",
+			"version":               "3.0",
+			"role":                  t.cfg.Role,
+			"node_id":               t.cfg.NodeID,
+			"db_backend":            t.db.Backend(),
+			"db_ok":                 dbOK,
+			"draining":              draining,
+			"active_jobs":           t.activeJobs.Load(),
+			"transcode_concurrency": t.cfg.TranscodeConcurrency,
+			"ffmpeg_threads":        t.cfg.FFmpegThreads,
+			"encoders":              t.Encoders(),
+			"queue":                 qStats,
+		})
+	}
+	mux.HandleFunc("GET /healthz", h)
+	mux.HandleFunc("GET /api/health", h)
+	return mux
 }
 
 func (t *Transcoder) EncoderName() string { return t.encoders["h264"] }
@@ -250,7 +324,6 @@ func BuildCustomLadder(m *MediaRecord, mode string, requested []string) ([]Rendi
 	var renditions []Rendition
 	for _, lbl := range norm {
 		targetH := heightForLabel[lbl]
-		// Never upscale above source height
 		if lbl != "original" && targetH > srcH {
 			continue
 		}
@@ -265,8 +338,6 @@ func BuildCustomLadder(m *MediaRecord, mode string, requested []string) ([]Rendi
 		})
 	}
 
-	// If every requested resolution was higher than source (e.g. requesting 1080p on a 512p video),
-	// safely fall back to native source height ("original") instead of failing or upscaling.
 	if len(renditions) == 0 {
 		renditions = append(renditions, Rendition{
 			Label:    "original",
@@ -335,112 +406,311 @@ func detectFirstEncoder(candidates []string, fallback string) string {
 	return fallback
 }
 
-func (t *Transcoder) Enqueue(media *MediaRecord, mode string, resolutions []string, ak, sk string) (bool, []string, []Rendition, error) {
+// Enqueue persists a transcode job into the shared Store (PG or SQLite) with ephemeral AES-256-GCM credentials.
+// Deduplication is enforced atomically via transcode_jobs.active_key across all API nodes.
+func (t *Transcoder) Enqueue(ctx context.Context, media *MediaRecord, mode string, resolutions []string, ak, sk string) (started bool, jobID string, resolvedLabels []string, renditions []Rendition, err error) {
 	mode = NormalizeMode(mode)
 	if mode == "remux" && !CanRemuxSource(media) {
-		return false, nil, nil, fmt.Errorf("source codec %q (%s) does not support lossless remux; use mode \"h264\" or \"h265\" instead", media.VideoCodec, media.PixFmt)
+		return false, "", nil, nil, fmt.Errorf("source codec %q (%s) does not support lossless remux; use mode \"h264\" or \"h265\" instead", media.VideoCodec, media.PixFmt)
 	}
-	if mode != "remux" && t.encoders[mode] == "" {
-		return false, nil, nil, fmt.Errorf("encoder for %s is not available in local ffmpeg", mode)
+	// In single-node ("all") mode, check local encoder right away; in split "api" mode, workers handle encoding.
+	if t.cfg.Role != "api" && mode != "remux" && t.encoders[mode] == "" {
+		return false, "", nil, nil, fmt.Errorf("encoder for %s is not available in local ffmpeg", mode)
 	}
 
-	renditions, resolvedLabels, err := BuildCustomLadder(media, mode, resolutions)
+	renditions, resolvedLabels, err = BuildCustomLadder(media, mode, resolutions)
 	if err != nil {
-		return false, nil, nil, err
+		return false, "", nil, nil, err
 	}
 
-	busyKey := media.Bucket + ":" + media.ETag + ":" + mode
-	t.mu.Lock()
-	if t.busy[busyKey] {
-		t.mu.Unlock()
-		return false, resolvedLabels, renditions, nil
+	credCipher, err := t.tokens.SealJobCred(JobCredPayload{
+		AK:     ak,
+		SK:     sk,
+		Bucket: media.Bucket,
+		Exp:    time.Now().Add(t.cfg.JobCredTTL).Unix(),
+	})
+	if err != nil {
+		return false, "", nil, nil, fmt.Errorf("seal ephemeral job credentials: %w", err)
 	}
-	t.busy[busyKey] = true
-	t.mu.Unlock()
 
-	enc := t.encoders[mode]
+	encHint := t.encoders[mode]
 	if mode == "remux" {
-		enc = "copy (remux)"
+		encHint = "copy (remux)"
 	}
 
-	if _, err := t.db.UpdateStreamState(media.Bucket, media.ETag, StreamState{
+	jobRec := &TranscodeJobRecord{
+		ID:          NewJobID(),
+		Bucket:      media.Bucket,
+		ObjectKey:   media.ObjectKey,
+		ETag:        media.ETag,
+		Mode:        mode,
+		Resolutions: resolvedLabels,
+		Renditions:  renditions,
+		Encoder:     encHint,
+		MaxAttempts: t.cfg.JobMaxAttempts,
+		CredCipher:  credCipher,
+	}
+
+	enqueued, existing, err := t.db.EnqueueJob(ctx, jobRec)
+	if err != nil {
+		return false, "", nil, nil, err
+	}
+	if !enqueued {
+		if existing != nil {
+			return false, existing.ID, existing.Resolutions, existing.Renditions, nil
+		}
+		return false, "", resolvedLabels, renditions, nil
+	}
+
+	_, _ = t.db.UpdateStreamState(media.Bucket, media.ETag, StreamState{
 		Mode:        mode,
 		Status:      "queued",
 		Progress:    0,
-		Encoder:     enc,
+		Encoder:     encHint,
 		Resolutions: resolvedLabels,
 		Renditions:  renditions,
-	}); err != nil {
-		t.release(busyKey)
-		return false, nil, nil, err
-	}
+	})
 
-	cp := *media
+	// Wake local worker immediately in --role=all mode
 	select {
-	case t.jobs <- transcodeJob{
-		media:       &cp,
-		mode:        mode,
-		resolutions: resolvedLabels,
-		renditions:  renditions,
-		ak:          ak,
-		sk:          sk,
-	}:
-		return true, resolvedLabels, renditions, nil
+	case t.notifyCh <- struct{}{}:
 	default:
-		t.release(busyKey)
-		_, _ = t.db.UpdateStreamState(media.Bucket, media.ETag, StreamState{
-			Mode:        mode,
-			Status:      "failed",
-			Encoder:     enc,
-			Resolutions: resolvedLabels,
-			Renditions:  renditions,
-			Error:       "transcode queue full",
-		})
-		return false, nil, nil, fmt.Errorf("transcode queue is full")
+	}
+
+	return true, jobRec.ID, resolvedLabels, renditions, nil
+}
+
+func (t *Transcoder) reclaimLoop(ctx context.Context) {
+	defer t.wg.Done()
+	interval := t.cfg.JobLeaseDuration / 3
+	if interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			req, fail, err := t.db.ReclaimExpiredJobs(rctx)
+			cancel()
+			if err != nil {
+				log.Printf("[gateway/reclaim] error: %v", err)
+			} else if req > 0 || fail > 0 {
+				log.Printf("[gateway/reclaim] expired leases processed requeued=%d failed=%d", req, fail)
+			}
+		}
 	}
 }
 
-func (t *Transcoder) release(busyKey string) {
-	t.mu.Lock()
-	delete(t.busy, busyKey)
-	t.mu.Unlock()
+func (t *Transcoder) workerLoop(ctx context.Context, slot int) {
+	defer t.wg.Done()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		job, err := t.db.ClaimNextJob(claimCtx, t.cfg.NodeID, t.cfg.JobLeaseDuration)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("[gateway/wk#%d] claim error: %v", slot, err)
+			t.sleepOrStop(ctx, t.cfg.JobPollInterval)
+			continue
+		}
+		if job == nil {
+			t.sleepOrStop(ctx, t.cfg.JobPollInterval)
+			continue
+		}
+
+		t.executeClaimedJob(slot, job)
+	}
 }
 
-func (t *Transcoder) worker(id int) {
-	for job := range t.jobs {
-		busyKey := job.media.Bucket + ":" + job.media.ETag + ":" + job.mode
-		log.Printf("[gateway/tc#%d] start mode=%s resolutions=%v bucket=%s key=%s etag=%s",
-			id, job.mode, job.resolutions, job.media.Bucket, job.media.ObjectKey, job.media.ETag)
+func (t *Transcoder) sleepOrStop(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.notifyCh:
+	case <-timer.C:
+	}
+}
 
-		usedEnc, bytesWritten, encSec, err := t.runJob(context.Background(), job)
-		if err != nil {
-			cleanErr := scrubPresignedURLs(err.Error())
-			log.Printf("[gateway/tc#%d] FAILED mode=%s bucket=%s key=%s: %s", id, job.mode, job.media.Bucket, job.media.ObjectKey, cleanErr)
-			_, _ = t.db.UpdateStreamState(job.media.Bucket, job.media.ETag, StreamState{
-				Mode:        job.mode,
-				Status:      "failed",
-				Encoder:     usedEnc,
-				Resolutions: job.resolutions,
-				Renditions:  job.renditions,
-				EncodeSec:   encSec,
-				Error:       cleanErr,
+func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
+	t.activeJobs.Add(1)
+	defer t.activeJobs.Add(-1)
+
+	log.Printf("[gateway/wk#%d node=%s] claimed job=%s attempt=%d/%d mode=%s resolutions=%v bucket=%s key=%s",
+		slot, t.cfg.NodeID, job.ID, job.Attempt, job.MaxAttempts, job.Mode, job.Resolutions, job.Bucket, job.ObjectKey)
+
+	// Decrypt ephemeral credentials strictly in memory
+	creds, credErr := t.tokens.OpenJobCred(job.CredCipher)
+	if credErr != nil {
+		msg := "failed to decrypt ephemeral job credentials: " + credErr.Error()
+		log.Printf("[gateway/wk#%d] FAILED job=%s: %s", slot, job.ID, msg)
+		_, _ = t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, job.Encoder, 0, msg, false, 0)
+		_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
+			Mode: job.Mode, Status: "failed", Encoder: job.Encoder, WorkerID: t.cfg.NodeID,
+			Resolutions: job.Resolutions, Renditions: job.Renditions, Error: msg,
+		})
+		return
+	}
+
+	media, err := t.db.Get(job.Bucket, job.ObjectKey)
+	if err != nil {
+		media = &MediaRecord{
+			ID:        MakeMediaID(job.Bucket, job.ObjectKey),
+			Bucket:    job.Bucket,
+			ObjectKey: job.ObjectKey,
+			ETag:      job.ETag,
+		}
+	}
+
+	// Graceful drain: use an independent context bounded by DrainTimeout so SIGTERM finishes this job cleanly.
+	drainBound := t.cfg.DrainTimeout
+	if drainBound <= 0 {
+		drainBound = 30 * time.Minute
+	}
+	jobCtx, cancelJob := context.WithTimeout(context.Background(), drainBound)
+	defer cancelJob()
+
+	var (
+		progMu      sync.Mutex
+		curProgress = 1
+		curEncSec   = 0.0
+		curEncoder  = t.encoders[job.Mode]
+		fencedOut   atomic.Bool
+	)
+	if job.Mode == "remux" {
+		curEncoder = "copy (remux)"
+	}
+
+	// Background heartbeat + fencing loop (renews lease every JobHeartbeatInterval)
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(t.cfg.JobHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+				progMu.Lock()
+				p, sec, enc := curProgress, curEncSec, curEncoder
+				progMu.Unlock()
+
+				hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				owned, herr := t.db.HeartbeatJob(hctx, job.ID, t.cfg.NodeID, t.cfg.JobLeaseDuration, p, sec, enc)
+				hcancel()
+				if herr != nil {
+					log.Printf("[gateway/wk#%d] heartbeat error job=%s: %v", slot, job.ID, herr)
+					continue
+				}
+				if !owned {
+					log.Printf("[gateway/wk#%d] LOST LEASE / CANCELLED job=%s; aborting ffmpeg", slot, job.ID)
+					fencedOut.Store(true)
+					cancelJob()
+					return
+				}
+			}
+		}
+	}()
+
+	onProgress := func(pct int, encSec float64, usedEnc string) {
+		progMu.Lock()
+		if pct > curProgress {
+			curProgress = pct
+		}
+		curEncSec = encSec
+		if usedEnc != "" {
+			curEncoder = usedEnc
+		}
+		progMu.Unlock()
+
+		_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
+			Mode:        job.Mode,
+			Status:      "running",
+			Progress:    pct,
+			Encoder:     usedEnc,
+			WorkerID:    t.cfg.NodeID,
+			Resolutions: job.Resolutions,
+			Renditions:  job.Renditions,
+			EncodeSec:   encSec,
+		})
+	}
+
+	usedEnc, bytesWritten, encSec, runErr := t.runJob(jobCtx, job, media, creds.AK, creds.SK, onProgress)
+	cancelJob()
+	<-hbDone
+
+	// If we lost lease or job was cancelled by DELETE /api/derived, do not overwrite DB state!
+	if fencedOut.Load() {
+		return
+	}
+
+	if runErr != nil {
+		cleanErr := scrubPresignedURLs(runErr.Error())
+		retryable := isRetryableJobError(runErr)
+		requeued, _ := t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, encSec, cleanErr, retryable, 5*time.Second)
+		if requeued {
+			log.Printf("[gateway/wk#%d] RETRY scheduled job=%s attempt=%d/%d mode=%s: %s",
+				slot, job.ID, job.Attempt, job.MaxAttempts, job.Mode, cleanErr)
+			_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
+				Mode: job.Mode, Status: "queued", Progress: 0, Encoder: usedEnc,
+				Resolutions: job.Resolutions, Renditions: job.Renditions, EncodeSec: encSec, Error: cleanErr,
 			})
 		} else {
-			log.Printf("[gateway/tc#%d] DONE mode=%s resolutions=%v bucket=%s key=%s encode=%.2fs bytes=%d",
-				id, job.mode, job.resolutions, job.media.Bucket, job.media.ObjectKey, encSec, bytesWritten)
-			_, _ = t.db.UpdateStreamState(job.media.Bucket, job.media.ETag, StreamState{
-				Mode:         job.mode,
-				Status:       "ready",
-				Progress:     100,
-				Encoder:      usedEnc,
-				Resolutions:  job.resolutions,
-				Renditions:   job.renditions,
-				DerivedBytes: bytesWritten,
-				EncodeSec:    encSec,
+			log.Printf("[gateway/wk#%d] FAILED job=%s mode=%s bucket=%s key=%s: %s",
+				slot, job.ID, job.Mode, job.Bucket, job.ObjectKey, cleanErr)
+			_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
+				Mode: job.Mode, Status: "failed", Encoder: usedEnc, WorkerID: t.cfg.NodeID,
+				Resolutions: job.Resolutions, Renditions: job.Renditions, EncodeSec: encSec, Error: cleanErr,
 			})
 		}
-		t.release(busyKey)
+		return
 	}
+
+	log.Printf("[gateway/wk#%d node=%s] DONE job=%s mode=%s resolutions=%v bucket=%s key=%s encode=%.2fs bytes=%d",
+		slot, t.cfg.NodeID, job.ID, job.Mode, job.Resolutions, job.Bucket, job.ObjectKey, encSec, bytesWritten)
+
+	_ = t.db.CompleteJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, bytesWritten, encSec)
+	_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
+		Mode:         job.Mode,
+		Status:       "ready",
+		Progress:     100,
+		Encoder:      usedEnc,
+		WorkerID:     t.cfg.NodeID,
+		Resolutions:  job.Resolutions,
+		Renditions:   job.Renditions,
+		DerivedBytes: bytesWritten,
+		EncodeSec:    encSec,
+	})
+}
+
+func isRetryableJobError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrExpiredToken) {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, fatal := range []string{
+		"access denied", "403", "nosuchbucket", "nosuchkey", "not found",
+		"not available in local ffmpeg", "does not support", "unsupported resolution",
+	} {
+		if strings.Contains(s, fatal) {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *Transcoder) ExtractThumbnail(ctx context.Context, s3c *TenantS3, m *MediaRecord) error {
@@ -500,24 +770,18 @@ func (t *Transcoder) ExtractThumbnail(ctx context.Context, s3c *TenantS3, m *Med
 	return t.db.SetHasThumb(m.Bucket, m.ETag, true)
 }
 
-func (t *Transcoder) runJob(ctx context.Context, job transcodeJob) (string, int64, float64, error) {
-	m := job.media
-	isRemux := canRemuxSingleOriginal(m, job.mode, job.renditions)
-	usedEnc := t.encoders[job.mode]
+func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *MediaRecord, ak, sk string, onProgress func(pct int, encSec float64, usedEnc string)) (string, int64, float64, error) {
+	isRemux := canRemuxSingleOriginal(m, job.Mode, job.Renditions)
+	usedEnc := t.encoders[job.Mode]
 	if isRemux {
 		usedEnc = "copy (remux)"
+	} else if usedEnc == "" {
+		return "", 0, 0, fmt.Errorf("encoder for %s is not available in local ffmpeg", job.Mode)
 	}
 
-	_, _ = t.db.UpdateStreamState(m.Bucket, m.ETag, StreamState{
-		Mode:        job.mode,
-		Status:      "running",
-		Progress:    1,
-		Encoder:     usedEnc,
-		Resolutions: job.resolutions,
-		Renditions:  job.renditions,
-	})
+	onProgress(1, 0, usedEnc)
 
-	s3c, err := t.s3f.ForCreds(ctx, job.ak, job.sk)
+	s3c, err := t.s3f.ForCreds(ctx, ak, sk)
 	if err != nil {
 		return usedEnc, 0, 0, fmt.Errorf("init tenant S3 client: %w", err)
 	}
@@ -555,26 +819,26 @@ func (t *Transcoder) runJob(ctx context.Context, job transcodeJob) (string, int6
 		}
 		segDuration = "4"
 	} else {
-		if len(job.renditions) == 1 {
+		if len(job.Renditions) == 1 {
 			args = append(args,
-				"-filter_complex", fmt.Sprintf("[0:v:0]scale=-2:%d,format=yuv420p[v0]", job.renditions[0].Height),
+				"-filter_complex", fmt.Sprintf("[0:v:0]scale=-2:%d,format=yuv420p[v0]", job.Renditions[0].Height),
 				"-map", "[v0]",
 			)
 		} else {
 			var splits, filters []string
-			for i, r := range job.renditions {
+			for i, r := range job.Renditions {
 				splits = append(splits, fmt.Sprintf("[s%d]", i))
 				filters = append(filters, fmt.Sprintf("[s%d]scale=-2:%d,format=yuv420p[v%d]", i, r.Height, i))
 			}
-			fc := fmt.Sprintf("[0:v:0]split=%d%s;%s", len(job.renditions), strings.Join(splits, ""), strings.Join(filters, ";"))
+			fc := fmt.Sprintf("[0:v:0]split=%d%s;%s", len(job.Renditions), strings.Join(splits, ""), strings.Join(filters, ";"))
 			args = append(args, "-filter_complex", fc)
-			for i := range job.renditions {
+			for i := range job.Renditions {
 				args = append(args, "-map", fmt.Sprintf("[v%d]", i))
 			}
 		}
 
-		for i, r := range job.renditions {
-			args = append(args, t.buildEncoderArgs(i, job.mode, usedEnc, r)...)
+		for i, r := range job.Renditions {
+			args = append(args, t.buildEncoderArgs(i, job.Mode, usedEnc, r)...)
 		}
 	}
 
@@ -627,30 +891,21 @@ func (t *Transcoder) runJob(ctx context.Context, job transcodeJob) (string, int6
 				}
 				if pct > lastPct {
 					lastPct = pct
-					_, _ = t.db.UpdateStreamState(m.Bucket, m.ETag, StreamState{
-						Mode:        job.mode,
-						Status:      "running",
-						Progress:    pct,
-						Encoder:     usedEnc,
-						Resolutions: job.resolutions,
-						Renditions:  job.renditions,
-						EncodeSec:   round2(time.Since(encodeStart).Seconds()),
-					})
+					onProgress(pct, round2(time.Since(encodeStart).Seconds()), usedEnc)
 				}
 			}
 		}
 	}
 
 	if err := cmd.Wait(); err != nil {
-		return usedEnc, 0, round2(time.Since(encodeStart).Seconds()), fmt.Errorf("ffmpeg %s failed: %v (%s)", job.mode, err, trimTail(stderrBuf.String(), 320))
+		return usedEnc, 0, round2(time.Since(encodeStart).Seconds()), fmt.Errorf("ffmpeg %s failed: %v (%s)", job.Mode, err, trimTail(stderrBuf.String(), 320))
 	}
 	encodeSec := round2(time.Since(encodeStart).Seconds())
 
-	if job.mode == "h265" || (isRemux && srcIsHEVC) {
+	if job.Mode == "h265" || (isRemux && srcIsHEVC) {
 		normalizeHEVCManifests(cmafDir)
 	}
 
-	// Extract embedded text subtitles (shared across all codec modes)
 	for _, sub := range m.Subtitles {
 		subKey := fmt.Sprintf("%s/%s/subs/sub_%d.vtt", t.cfg.DerivedPrefix, m.ETag, sub.Index)
 		if s3c.Exists(ctx, m.Bucket, subKey) {
@@ -669,7 +924,7 @@ func (t *Transcoder) runJob(ctx context.Context, job transcodeJob) (string, int6
 		return usedEnc, 0, encodeSec, fmt.Errorf("ffmpeg produced no CMAF outputs")
 	}
 
-	subDir := ModeSubDir(job.mode)
+	subDir := ModeSubDir(job.Mode)
 	s3Prefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, m.ETag, subDir)
 	_, _ = s3c.DeletePrefix(ctx, m.Bucket, s3Prefix)
 
@@ -689,6 +944,9 @@ func (t *Transcoder) runJob(ctx context.Context, job transcodeJob) (string, int6
 	ordered := append(segments, manifests...)
 	var totalBytes int64
 	for i, ent := range ordered {
+		if ctx.Err() != nil {
+			return usedEnc, totalBytes, encodeSec, ctx.Err()
+		}
 		name := ent.Name()
 		localPath := filepath.Join(cmafDir, name)
 		if info, err := os.Stat(localPath); err == nil {
@@ -704,16 +962,7 @@ func (t *Transcoder) runJob(ctx context.Context, job transcodeJob) (string, int6
 		}
 		if pct > lastPct {
 			lastPct = pct
-			_, _ = t.db.UpdateStreamState(m.Bucket, m.ETag, StreamState{
-				Mode:         job.mode,
-				Status:       "running",
-				Progress:     pct,
-				Encoder:      usedEnc,
-				Resolutions:  job.resolutions,
-				Renditions:   job.renditions,
-				DerivedBytes: totalBytes,
-				EncodeSec:    encodeSec,
-			})
+			onProgress(pct, encodeSec, usedEnc)
 		}
 	}
 
@@ -800,10 +1049,10 @@ func scrubPresignedURLs(s string) string {
 
 func trimTail(s string, max int) string {
 	s = strings.TrimSpace(s)
-	if len(s) > max {
-		return s[len(s)-max:]
+	if len(s) <= max {
+		return s
 	}
-	return s
+	return s[len(s)-max:]
 }
 
 func round2(v float64) float64 {
@@ -816,8 +1065,10 @@ func mimeForDerived(name string) string {
 		return "application/dash+xml"
 	case ".m3u8":
 		return "application/vnd.apple.mpegurl"
-	case ".m4s", ".mp4":
+	case ".m4s":
 		return "video/iso.segment"
+	case ".mp4":
+		return "video/mp4"
 	case ".vtt":
 		return "text/vtt; charset=utf-8"
 	case ".jpg", ".jpeg":

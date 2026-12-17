@@ -169,7 +169,7 @@
     <div class="brand">
       <div class="logo">S3</div>
       <div>
-        <h1>S3 Stream Gateway — 在线接口文档与调试台 (v2.2)</h1>
+        <h1>S3 Stream Gateway — 在线接口文档与调试台 (v3.0 HA)</h1>
         <div class="sub mono" id="base-url-sub">Loading...</div>
       </div>
     </div>
@@ -773,9 +773,16 @@
       try {
         const res = await fetch("/api/health");
         const data = await res.json();
-        const encs = data.encoders ? Object.entries(data.encoders).filter(([,v]) => v).map(([k,v]) => k + ":" + v).join(" / ") : data.encoder;
+        const roleTag = (data.role || "all").toUpperCase();
+        const dbTag = (data.db_backend || "sqlite").toUpperCase();
+        const q = data.queue || {};
+        const qPart = (typeof q.queued === "number") ? ` · 队列 ${q.queued}待/${q.running}跑` : "";
+        const encs = data.encoders ? Object.entries(data.encoders).filter(([,v]) => v).map(([k,v]) => k + ":" + v).join("/") : "";
+        const encPart = encs ? " · " + encs : "";
+        const dotColor = data.db_ok === false ? "var(--red)" : "var(--green)";
         document.getElementById("health-pill").innerHTML =
-          '<span class="dot"></span> ' + escHtml(data.s3_endpoint) + ' · ' + escHtml(encs) + ' (并发 ' + escHtml(data.transcode_concurrency) + ' / ' + escHtml(data.ffmpeg_threads) + '核)';
+          '<span class="dot" style="background:' + dotColor + '"></span> ' +
+          escHtml(roleTag + "/" + dbTag) + ' · ' + escHtml(data.s3_endpoint || "") + escHtml(encPart + qPart);
       } catch {
         document.getElementById("health-pill").textContent = "健康检查失败";
       }
@@ -1091,6 +1098,7 @@ resp, err := http.DefaultClient.Do(req)`
 
         const infoParts = [];
         if (st.encoder) infoParts.push(escHtml(st.encoder));
+        if (st.worker_id) infoParts.push("worker:" + escHtml(st.worker_id));
         if (st.derived_bytes > 0) infoParts.push(fmtBytes(st.derived_bytes));
         if (st.encode_sec > 0) infoParts.push(st.encode_sec + "s");
 

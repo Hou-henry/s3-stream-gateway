@@ -1,0 +1,24 @@
+[Unit]
+Description=S3 Stream Gateway — Elastic Transcode Worker Node (--role=worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/s3-stream-gateway
+EnvironmentFile=/opt/s3-stream-gateway/.env
+Environment=PATH=/opt/s3-stream-gateway/bin:/opt/s3-stream-media/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/s3-stream-gateway/s3-stream-gateway --role=worker
+Restart=always
+RestartSec=5
+# Allow in-flight H.264/H.265 transcode jobs to finish gracefully on stop/upgrade
+TimeoutStopSec=1800
+KillSignal=SIGTERM
+LimitNOFILE=65536
+# Production 40C/126GB node: CPUQuota=1600% MemoryMax=16G
+# Test 4C node: CPUQuota=200% MemoryMax=2G
+CPUQuota=200%
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

@@ -24,12 +24,12 @@ import (
 type Server struct {
 	cfg    *Config
 	s3f    *S3Factory
-	db     *DB
+	db     Store
 	tc     *Transcoder
 	tokens *TokenCodec
 }
 
-func NewServer(cfg *Config, s3f *S3Factory, db *DB, tc *Transcoder, tokens *TokenCodec) *Server {
+func NewServer(cfg *Config, s3f *S3Factory, db Store, tc *Transcoder, tokens *TokenCodec) *Server {
 	return &Server{
 		cfg:    cfg,
 		s3f:    s3f,
@@ -72,15 +72,47 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":                "ok",
+	dbOK := true
+	var qStats JobQueueStats
+	backend := "none"
+	if s.db != nil {
+		backend = s.db.Backend()
+		if err := s.db.Ping(r.Context()); err != nil {
+			dbOK = false
+		} else {
+			qStats, _ = s.db.QueueStats(r.Context())
+		}
+	}
+	code := http.StatusOK
+	status := "ok"
+	if !dbOK {
+		code = http.StatusServiceUnavailable
+		status = "db_unavailable"
+	}
+	var activeS3 string
+	if s.s3f != nil {
+		activeS3 = s.s3f.ActiveEndpoint()
+	}
+	var encName string
+	var encs map[string]string
+	if s.tc != nil {
+		encName = s.tc.EncoderName()
+		encs = s.tc.Encoders()
+	}
+	writeJSON(w, code, map[string]any{
+		"status":                status,
 		"service":               "s3-stream-gateway",
-		"version":               "2.2",
-		"s3_endpoint":           s.s3f.ActiveEndpoint(),
+		"version":               "3.0",
+		"role":                  s.cfg.Role,
+		"node_id":               s.cfg.NodeID,
+		"db_backend":            backend,
+		"db_ok":                 dbOK,
+		"queue":                 qStats,
+		"s3_endpoint":           activeS3,
 		"s3_public_endpoint":    s.cfg.S3PublicEndpoint,
 		"derived_prefix":        s.cfg.DerivedPrefix,
-		"encoder":               s.tc.EncoderName(),
-		"encoders":              s.tc.Encoders(),
+		"encoder":               encName,
+		"encoders":              encs,
 		"supported_modes":       []string{"remux", "h264", "h265"},
 		"supported_resolutions": []string{"original", "1080p", "720p", "360p"},
 		"transcode_concurrency": s.cfg.TranscodeConcurrency,
@@ -308,6 +340,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		DashURL      string      `json:"dash_url"`
 		HLSURL       string      `json:"hls_url"`
 		Encoder      string      `json:"encoder,omitempty"`
+		WorkerID     string      `json:"worker_id,omitempty"`
 		Resolutions  []string    `json:"resolutions,omitempty"`
 		Renditions   []Rendition `json:"renditions,omitempty"`
 		DerivedBytes int64       `json:"derived_bytes"`
@@ -324,6 +357,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 				DashURL:      fmt.Sprintf("%s/api/p/%s/%s/manifest.mpd", base, token, dir),
 				HLSURL:       fmt.Sprintf("%s/api/p/%s/%s/master.m3u8", base, token, dir),
 				Encoder:      sst.Encoder,
+				WorkerID:     sst.WorkerID,
 				Resolutions:  sst.Resolutions,
 				Renditions:   sst.Renditions,
 				DerivedBytes: sst.DerivedBytes,
@@ -475,7 +509,7 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	started, labels, rends, err := s.tc.Enqueue(rec, mode, req.Resolutions, ak, sk)
+	started, jobID, labels, rends, err := s.tc.Enqueue(r.Context(), rec, mode, req.Resolutions, ak, sk)
 	if err != nil {
 		if strings.Contains(err.Error(), "does not support") || strings.Contains(err.Error(), "only supports") || strings.Contains(err.Error(), "unsupported resolution") {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -488,6 +522,7 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"id":                   rec.ID,
+		"job_id":               jobID,
 		"bucket":               rec.Bucket,
 		"object_key":           rec.ObjectKey,
 		"etag":                 rec.ETag,
@@ -570,6 +605,7 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 			resp["mode"] = sst.Mode
 			resp["progress"] = sst.Progress
 			resp["encoder"] = sst.Encoder
+			resp["worker_id"] = sst.WorkerID
 			resp["resolutions"] = sst.Resolutions
 			resp["renditions"] = sst.Renditions
 			resp["derived_bytes"] = sst.DerivedBytes
@@ -655,6 +691,7 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	// Selective per-codec cleanup
 	if modeFilter != "" && modeFilter != "all" {
 		normMode := NormalizeMode(modeFilter)
+		_ = s.db.CancelActiveJobs(r.Context(), bucket, etag, normMode)
 		prefix := fmt.Sprintf("%s/%s/%s/", s.cfg.DerivedPrefix, etag, ModeSubDir(normMode))
 		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
 		if derr != nil {
@@ -674,6 +711,7 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Full cleanup (source deleted or clearing all derived artifacts)
+	_ = s.db.CancelActiveJobs(r.Context(), bucket, etag, "all")
 	deletedIndex := false
 	if existing != nil {
 		if err := s.db.Delete(existing.ID); err == nil {

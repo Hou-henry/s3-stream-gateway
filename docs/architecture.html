@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>S3 Stream Gateway (v2.2) — 当前系统架构图</title>
+  <title>S3 Stream Gateway (v3.0 HA) — 高可用解耦架构图</title>
   <style>
     :root {
       --bg: #0b0e14; --card: #121722; --surface2: #181f2e; --border: rgba(255,255,255,0.12);
@@ -47,8 +47,8 @@
   <div class="wrap">
     <div class="head">
       <div>
-        <h1>S3 Stream Gateway (v2.2) — 当前系统架构图</h1>
-        <div class="sub">多租户 SeaweedFS S3 伴生流媒体网关 · H.264 / H.265 / Remux · 自选分辨率 · 零控制台改动</div>
+        <h1>S3 Stream Gateway (v3.0 HA) — 高可用解耦架构图</h1>
+        <div class="sub">无状态 API 网关多活 + 弹性转码 Worker 集群 + PostgreSQL FOR UPDATE SKIP LOCKED + SeaweedFS S3</div>
       </div>
       <button class="btn" id="theme-btn">切换浅色</button>
     </div>
@@ -56,20 +56,20 @@
     <div class="panel">
       <div class="toolbar">
         <div class="tabs">
-          <button class="btn mode-btn" data-mode="all">① v2.2 全景</button>
-          <button class="btn mode-btn" data-mode="direct">② 原画直通 (不过网关)</button>
-          <button class="btn mode-btn" data-mode="cmaf">③ 多编码 CMAF (过网关)</button>
-          <button class="btn mode-btn" data-mode="iam">④ 跨桶 IAM 拦截 (403)</button>
+          <button class="btn mode-btn" data-mode="all">① v3.0 高可用全景</button>
+          <button class="btn mode-btn" data-mode="job">② PG 抢单与故障转移</button>
+          <button class="btn mode-btn" data-mode="play">③ 双活播放数据流</button>
+          <button class="btn mode-btn" data-mode="upgrade">④ 零中断滚动发版</button>
         </div>
         <div class="legend">
-          <span><i class="sw" style="background:var(--c1)"></i>原有系统（0 改动）</span>
-          <span><i class="sw" style="background:var(--c2)"></i>新增 Gateway + Worker（同进程合设）</span>
-          <span><i class="sw" style="background:var(--c3)"></i>业务方轻量接入</span>
+          <span><i class="sw" style="background:var(--c2)"></i>无状态网关 (--role=api)</span>
+          <span><i class="sw" style="background:var(--c3)"></i>弹性 Worker (--role=worker)</span>
+          <span><i class="sw" style="background:var(--c1)"></i>PostgreSQL + SeaweedFS 底座</span>
         </div>
       </div>
 
       <div class="canvas">
-        <svg viewBox="0 0 1020 340" aria-label="S3 Stream Gateway v2.2 当前架构图">
+        <svg viewBox="0 0 1020 342" aria-label="S3 Stream Gateway v3.0 高可用解耦架构图">
           <defs>
             <marker id="m-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c1)" /></marker>
             <marker id="m-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c2)" /></marker>
@@ -77,103 +77,104 @@
             <marker id="m-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--err)" /></marker>
           </defs>
 
-          <rect x="6" y="34" width="206" height="260" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
-          <text x="16" y="53" font-size="12" font-weight="700" fill="var(--c1)">1. 终端 &amp; 原有控制台</text>
+          <rect x="6" y="34" width="184" height="262" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
+          <text x="16" y="53" font-size="12" font-weight="700" fill="var(--c1)">1. 业务方 &amp; 入口 LB</text>
 
-          <rect x="268" y="34" width="206" height="260" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
-          <text x="278" y="53" font-size="12" font-weight="700" fill="var(--c1)">2. 业务方后端（已有）</text>
+          <rect x="234" y="34" width="218" height="262" rx="10" fill="var(--card)" stroke="var(--c2)" stroke-width="1.8" />
+          <rect x="234" y="34" width="218" height="262" rx="10" fill="var(--c2)" fill-opacity="0.07" />
+          <text x="244" y="53" font-size="12" font-weight="700" fill="var(--c2)">2. 网关集群 (--role=api)</text>
 
-          <rect x="532" y="34" width="224" height="260" rx="10" fill="var(--card)" stroke="var(--c2)" stroke-width="1.8" />
-          <rect x="532" y="34" width="224" height="260" rx="10" fill="var(--c2)" fill-opacity="0.08" />
-          <text x="542" y="53" font-size="12" font-weight="700" fill="var(--c2)">3. 新增 · Gateway :8090</text>
-          <rect x="706" y="40" width="42" height="17" rx="4" fill="var(--c2)" />
-          <text x="727" y="52" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">v2.2</text>
+          <rect x="498" y="34" width="268" height="262" rx="10" fill="var(--card)" stroke="var(--c3)" stroke-width="1.6" />
+          <rect x="498" y="34" width="268" height="262" rx="10" fill="var(--c3)" fill-opacity="0.06" />
+          <text x="508" y="53" font-size="12" font-weight="700" fill="var(--c3)">3. PG 队列 &amp; Worker 集群</text>
 
-          <rect x="814" y="34" width="200" height="260" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
-          <text x="824" y="53" font-size="12" font-weight="700" fill="var(--c1)">4. SeaweedFS S3 :8333</text>
+          <rect x="812" y="34" width="202" height="262" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
+          <text x="822" y="53" font-size="12" font-weight="700" fill="var(--c1)">4. SeaweedFS S3 :8333</text>
 
-          <g id="n-console-old" class="arch-node" data-key="console-old">
-            <rect x="16" y="64" width="186" height="66" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.1" stroke-dasharray="4 3" />
-            <rect x="16" y="64" width="186" height="66" rx="8" fill="var(--c1)" fill-opacity="0.08" />
-            <text x="26" y="83" font-size="12" font-weight="700" fill="var(--fg)">自研控制台 &amp; 旧 :8080</text>
-            <text x="26" y="102" font-size="12" fill="var(--muted)">前后端 0 改动 · 互不干扰</text>
-            <text x="26" y="120" font-size="12" fill="var(--muted)">80%/90% 水位线照常告警</text>
+          <g id="n-clients" class="arch-node" data-key="clients">
+            <rect x="16" y="66" width="164" height="84" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
+            <rect x="16" y="66" width="164" height="84" rx="8" fill="var(--c1)" fill-opacity="0.09" />
+            <text x="26" y="86" font-size="12" font-weight="700" fill="var(--fg)">业务后端 + 终端</text>
+            <text x="26" y="106" font-size="12" fill="var(--muted)">后端: AK/SK 调管理 API</text>
+            <text x="26" y="125" font-size="12" fill="var(--muted)">终端: 免密播 Direct/CMAF</text>
+            <text x="26" y="142" font-size="12" fill="var(--muted)">旧控制台 &amp; :8080 0改动</text>
           </g>
 
-          <g id="n-end-player" class="arch-node" data-key="end-player">
-            <rect x="16" y="142" width="186" height="140" rx="8" fill="var(--card)" stroke="var(--c3)" stroke-width="1.5" stroke-dasharray="5 3" />
-            <rect x="16" y="142" width="186" height="140" rx="8" fill="var(--c3)" fill-opacity="0.10" />
-            <text x="26" y="162" font-size="12" font-weight="700" fill="var(--c3)">业务方终端 / 内置试播</text>
-            <text x="26" y="183" font-size="12" fill="var(--fg)">direct: 原生 &lt;video&gt; 直连</text>
-            <text x="26" y="203" font-size="12" fill="var(--muted)">cmaf: Shaka / Safari HLS</text>
-            <text x="26" y="223" font-size="12" fill="var(--muted)">H.264 / H.265 / 清晰度切</text>
-            <text x="26" y="243" font-size="12" fill="var(--muted)">iOS AVPlayer / ExoPlayer</text>
-            <text x="26" y="268" font-size="12" font-weight="700" fill="var(--c2)">永不接触明文 AK / SK</text>
+          <g id="n-lb" class="arch-node" data-key="lb">
+            <rect x="16" y="168" width="164" height="114" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
+            <rect x="16" y="168" width="164" height="114" rx="8" fill="var(--c2)" fill-opacity="0.10" />
+            <text x="26" y="188" font-size="12" font-weight="700" fill="var(--c2)">高可用入口 LB</text>
+            <text x="26" y="208" font-size="12" fill="var(--fg)">多网关轮询 · 无粘性</text>
+            <text x="26" y="228" font-size="12" fill="var(--muted)">探活 GET /api/health</text>
+            <text x="26" y="248" font-size="12" fill="var(--muted)">DB 异常自动返 503</text>
+            <text x="26" y="268" font-size="12" fill="var(--muted)">任意网关可扩至 N 台</text>
           </g>
 
-          <g id="n-biz-s3" class="arch-node" data-key="biz-s3">
-            <rect x="278" y="64" width="186" height="66" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
-            <rect x="278" y="64" width="186" height="66" rx="8" fill="var(--c1)" fill-opacity="0.10" />
-            <text x="288" y="83" font-size="12" font-weight="700" fill="var(--fg)">原有 S3 SDK 上传 (0改)</text>
-            <text x="288" y="102" font-size="12" fill="var(--muted)">原路径上传 · 零数据迁移</text>
-            <text x="288" y="120" font-size="12" fill="var(--muted)">列桶忽略 .stream-media/</text>
+          <g id="n-api-1" class="arch-node" data-key="api">
+            <rect x="244" y="66" width="198" height="96" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.5" />
+            <rect x="244" y="66" width="198" height="96" rx="8" fill="var(--c2)" fill-opacity="0.14" />
+            <text x="254" y="86" font-size="12" font-weight="700" fill="var(--c2)">Gateway-1 (.93:8090)</text>
+            <text x="254" y="105" font-size="12" fill="var(--fg)">完全无状态 · 零转码负载</text>
+            <text x="254" y="123" font-size="12" fill="var(--muted)">/api/* · /docs · 令牌代理</text>
+            <text x="254" y="141" font-size="12" fill="var(--muted)">共享 PLAY_TOKEN_SECRET</text>
           </g>
 
-          <g id="n-biz-api" class="arch-node" data-key="biz-api">
-            <rect x="278" y="168" width="186" height="114" rx="8" fill="var(--card)" stroke="var(--c3)" stroke-width="1.5" stroke-dasharray="5 3" />
-            <rect x="278" y="168" width="186" height="114" rx="8" fill="var(--c3)" fill-opacity="0.11" />
-            <text x="288" y="187" font-size="12" font-weight="700" fill="var(--c3)">业务后端调用 (~20行)</text>
-            <text x="288" y="207" font-size="12" fill="var(--fg)">Header 带自有 AK / SK</text>
-            <text x="288" y="226" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">POST /play {codec}</text>
-            <text x="288" y="245" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">POST /transcode</text>
-            <text x="288" y="264" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">DEL  /derived {mode}</text>
+          <g id="n-api-2" class="arch-node" data-key="api">
+            <rect x="244" y="176" width="198" height="106" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.5" />
+            <rect x="244" y="176" width="198" height="106" rx="8" fill="var(--c2)" fill-opacity="0.14" />
+            <text x="254" y="196" font-size="12" font-weight="700" fill="var(--c2)">Gateway-2 (.92:8090)</text>
+            <text x="254" y="215" font-size="12" fill="var(--fg)">多活热备 · 随时扩 N 台</text>
+            <text x="254" y="233" font-size="12" fill="var(--muted)">AES 令牌全节点互认</text>
+            <text x="254" y="251" font-size="12" fill="var(--muted)">CMAF /api/p/{token}/*</text>
+            <text x="254" y="269" font-size="12" fill="var(--muted)">1年 immutable 强缓存</text>
           </g>
 
-          <g id="n-gw-api" class="arch-node" data-key="gw-api">
-            <rect x="542" y="64" width="204" height="62" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
-            <rect x="542" y="64" width="204" height="62" rx="8" fill="var(--c2)" fill-opacity="0.14" />
-            <text x="552" y="83" font-size="12" font-weight="700" fill="var(--c2)">管理 API + 分Tab /docs</text>
-            <text x="552" y="101" font-size="12" fill="var(--muted)">内置 Shaka · 独立响应面板</text>
-            <text x="552" y="118" font-size="12" fill="var(--muted)">按请求建 S3Client · 零池</text>
+          <g id="n-db" class="arch-node" data-key="db">
+            <rect x="508" y="66" width="248" height="86" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.6" />
+            <rect x="508" y="66" width="248" height="86" rx="8" fill="var(--c1)" fill-opacity="0.12" />
+            <text x="518" y="86" font-size="12" font-weight="700" fill="var(--c1)">PostgreSQL (.91:5432 / vod)</text>
+            <text x="518" y="105" font-size="12" font-family="ui-monospace, monospace" fill="var(--fg)">media_items · watch_progress</text>
+            <text x="518" y="123" font-size="12" font-family="ui-monospace, monospace" fill="var(--c3)">transcode_jobs (SKIP LOCKED)</text>
+            <text x="518" y="141" font-size="12" fill="var(--muted)">零 Redis/MQ · 凭据完结即清</text>
           </g>
 
-          <g id="n-gw-token" class="arch-node" data-key="gw-token">
-            <rect x="542" y="136" width="204" height="66" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
-            <rect x="542" y="136" width="204" height="66" rx="8" fill="var(--c2)" fill-opacity="0.14" />
-            <text x="552" y="155" font-size="12" font-weight="700" fill="var(--c2)">AES-256-GCM 播放代理</text>
-            <text x="552" y="173" font-size="12" font-family="ui-monospace, monospace" fill="var(--fg)">/api/p/{token}/*</text>
-            <text x="552" y="191" font-size="12" fill="var(--muted)">CMAF 经此代理 · 1年缓存</text>
+          <g id="n-wk-1" class="arch-node" data-key="worker">
+            <rect x="508" y="166" width="118" height="116" rx="8" fill="var(--card)" stroke="var(--c3)" stroke-width="1.5" />
+            <rect x="508" y="166" width="118" height="116" rx="8" fill="var(--c3)" fill-opacity="0.12" />
+            <text x="518" y="186" font-size="12" font-weight="700" fill="var(--c3)">Worker-1 (.93)</text>
+            <text x="518" y="205" font-size="12" fill="var(--fg)">H.264 / H.265</text>
+            <text x="518" y="224" font-size="12" fill="var(--muted)">Remux + 自选档</text>
+            <text x="518" y="243" font-size="12" fill="var(--muted)">10s 心跳续租</text>
+            <text x="518" y="262" font-size="12" fill="var(--muted)">:8095/healthz</text>
           </g>
 
-          <g id="n-gw-core" class="arch-node" data-key="gw-core">
-            <rect x="542" y="212" width="204" height="70" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
-            <rect x="542" y="212" width="204" height="70" rx="8" fill="var(--c2)" fill-opacity="0.14" />
-            <text x="552" y="231" font-size="12" font-weight="700" fill="var(--c2)">同进程 Worker + SQLite</text>
-            <text x="552" y="249" font-size="12" fill="var(--fg)">H.264 / H.265 / Remux</text>
-            <text x="552" y="267" font-size="12" fill="var(--muted)">原画·1080·720·360p 限核</text>
+          <g id="n-wk-2" class="arch-node" data-key="worker">
+            <rect x="638" y="166" width="118" height="116" rx="8" fill="var(--card)" stroke="var(--c3)" stroke-width="1.5" />
+            <rect x="638" y="166" width="118" height="116" rx="8" fill="var(--c3)" fill-opacity="0.12" />
+            <text x="648" y="186" font-size="12" font-weight="700" fill="var(--c3)">Worker-2 (.92)</text>
+            <text x="648" y="205" font-size="12" fill="var(--fg)">横向可扩 N 台</text>
+            <text x="648" y="224" font-size="12" fill="var(--muted)">45s 超时接管</text>
+            <text x="648" y="243" font-size="12" fill="var(--muted)">发版优雅排空</text>
+            <text x="648" y="262" font-size="12" fill="var(--muted)">:8095/healthz</text>
           </g>
 
-          <g id="n-s3-iam" class="arch-node" data-key="s3-iam">
-            <rect x="824" y="64" width="180" height="54" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
-            <rect x="824" y="64" width="180" height="54" rx="8" fill="var(--c1)" fill-opacity="0.10" />
-            <text x="834" y="83" font-size="12" font-weight="700" fill="var(--fg)">SeaweedFS IAM 门禁</text>
-            <text x="834" y="102" font-size="12" fill="var(--muted)">按租户 AK/SK 硬隔离</text>
+          <g id="n-s3-iam" class="arch-node" data-key="s3">
+            <rect x="822" y="66" width="182" height="62" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
+            <rect x="822" y="66" width="182" height="62" rx="8" fill="var(--c1)" fill-opacity="0.10" />
+            <text x="832" y="86" font-size="12" font-weight="700" fill="var(--fg)">多节点 S3 :8333 + IAM</text>
+            <text x="832" y="105" font-size="12" fill="var(--muted)">自动探活 · 故障节点摘除</text>
+            <text x="832" y="121" font-size="12" fill="var(--muted)">按租户 AK/SK 硬隔离</text>
           </g>
 
-          <g id="n-s3-derived" class="arch-node" data-key="s3-derived">
-            <rect x="824" y="128" width="180" height="72" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.6" />
-            <rect x="824" y="128" width="180" height="72" rx="8" fill="var(--c2)" fill-opacity="0.14" />
-            <text x="834" y="147" font-size="12" font-weight="700" fill="var(--c2)">.stream-media/{etag}/</text>
-            <text x="834" y="166" font-size="12" font-family="ui-monospace, monospace" fill="var(--fg)">cmaf/ h265/ remux/</text>
-            <text x="834" y="185" font-size="12" fill="var(--muted)">多编码共存 · 计入水位</text>
-          </g>
-
-          <g id="n-s3-source" class="arch-node" data-key="s3-source">
-            <rect x="824" y="212" width="180" height="70" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
-            <rect x="824" y="212" width="180" height="70" rx="8" fill="var(--c1)" fill-opacity="0.10" />
-            <text x="834" y="231" font-size="12" font-weight="700" fill="var(--fg)">业务方自有 Bucket</text>
-            <text x="834" y="250" font-size="12" fill="var(--muted)">原有 MP4 / MKV 母带</text>
-            <text x="834" y="269" font-size="12" fill="var(--muted)">原画直通 206 直连此处</text>
+          <g id="n-s3-data" class="arch-node" data-key="s3">
+            <rect x="822" y="142" width="182" height="140" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.3" />
+            <rect x="822" y="142" width="182" height="140" rx="8" fill="var(--c1)" fill-opacity="0.10" />
+            <text x="832" y="162" font-size="12" font-weight="700" fill="var(--fg)">业务方自有 Bucket</text>
+            <text x="832" y="183" font-size="12" fill="var(--muted)">母带: 原路径 (0 迁移)</text>
+            <text x="832" y="203" font-size="12" font-family="ui-monospace, monospace" fill="var(--c2)">.stream-media/{etag}/</text>
+            <text x="832" y="222" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">cmaf/ h265/ remux/</text>
+            <text x="832" y="244" font-size="12" fill="var(--muted)">原画直通 206 直连此处</text>
+            <text x="832" y="264" font-size="12" fill="var(--muted)">沿用 80%/90% 水位告警</text>
           </g>
 
           <g id="edges"></g>
@@ -184,80 +185,78 @@
 
     <div class="notes">
       <div class="note-card">
-        <strong>① 视频流是否经过网关？</strong>
-        <code>direct_url</code> 原画直通直接连 SeaweedFS <code>:8333</code>（不过网关）；CMAF（<code>dash_url / hls_url</code>）目前经网关 <code>/api/p/{token}/*</code> 代理转发，后续可在 S3 开启 CORS 后改为 302 重定向直连卸载 99%+ 流量。
+        <strong>① 网关彻底无状态（--role=api）</strong>
+        全节点共享 <code>PLAY_TOKEN_SECRET</code>，任意节点签出的 <code>/api/p/{token}/*</code> 全集群互认；不跑 <code>ffmpeg</code>、零本地盘状态，LB 按 <code>/api/health</code> 自动探活摘流。
       </div>
       <div class="note-card">
-        <strong>② 网关与 Worker 是否耦合？</strong>
-        当前为单进程合设（HTTP 网关 + SQLite WAL + 内存转码协程池），无 Redis / 无外部 DB，部署最简；后续多节点横向扩充 H.265 算力时可演进为 <code>--role=api|worker</code> 解耦架构。
+        <strong>② Worker 横向扩容与宕机自愈（--role=worker）</strong>
+        利用 PostgreSQL <code>FOR UPDATE SKIP LOCKED</code> 原子抢单、<code>10s</code> 心跳续租与 <code>45s</code> 超时自动接管，收到 <code>SIGTERM</code> 优雅排空跑完手头任务再退出。
       </div>
       <div class="note-card">
-        <strong>③ 编码与分辨率能力（v2.2）</strong>
-        支持 <code>h264</code> / <code>h265</code>（省 ~35% 码率 + RFC 6381 <code>hvc1</code>）/ <code>remux</code> 分目录共存，自由勾选 <code>{原画, 1080p, 720p, 360p}</code> 并自动防上采样与去重。
+        <strong>③ 凭据零明文落盘</strong>
+        任务凭据以独立 AAD <code>AES-256-GCM</code> 短效密文暂存 <code>transcode_jobs.cred_cipher</code>，Worker 内存解密执行并在任务完结瞬间置空擦除。
       </div>
     </div>
   </div>
 
   <script>
     const INFO = {
-      "console-old": "【原有 0 改动】自研控制台前后端完全不动，原 10.19.1.93:8080 演示服务完全不动；80%/90% 容量水位线告警继续生效。",
-      "end-player": "【业务方终端 / 内置试播】原画直通由 <video> 直连 S3；CMAF 经本地内置 Shaka Player（DASH）或 Safari 原生 HLS 播放，支持实时切换 H.264/H.265 与清晰度 ABR/锁档，全程永不接触 AK/SK。",
-      "biz-s3": "【原有 0 改动】业务方继续用现有 S3 SDK 往自己 Bucket 传视频；仅需在列桶遍历时忽略 .stream-media/ 前缀。",
-      "biz-api": "【业务方轻量接入】后端携带自有 AK/SK 调用：POST /api/play 直接指定 codec={h264,h265,remux}（已移除冗余 prefer）；POST /api/transcode 自由勾选分辨率；DELETE /api/derived 按编码精准清理。",
-      "gw-api": "【新增 :8090（同进程合设）】单二进制零 CGO，内置零外网 CDN 的分接口 Tab 调试台（每接口独立配置与响应面板 + 内置 Shaka）与 OpenAPI 3.0.3，按请求建 S3Client 无凭证池。",
-      "gw-token": "【CMAF 播放代理（当前过网关）】AES-256-GCM 无状态加密令牌锁定单桶单 ETag，网关解密后流式代理 .m4s（1 年 immutable 缓存，AK/SK 吊销秒失效）；后续高流量时可切为 302 重定向直连 S3。",
-      "gw-core": "【同进程转码 Worker + SQLite】当前与 API 网关耦合在同一进程：Range ffprobe 懒探测 + 内存协程池执行 H.264/H.265/Remux 与 {原画,1080p,720p,360p} 限核转码；后续多节点扩容可拆 --role=api|worker。",
-      "s3-iam": "【原有 SeaweedFS IAM】租户 A 用自己的 AK/SK 尝试操作租户 B 的桶会被 SeaweedFS 直接 403 拦截，充当底层多租户隔离硬防线。",
-      "s3-derived": "【新增桶内多编码前缀】派生产物分目录存于业务方自有桶 .stream-media/{etag}/{cmaf,cmaf_h265,cmaf_remux}/，同片可共存多编码，自动计入容量水位，支持按 mode 单独清理。",
-      "s3-source": "【原有 0 迁移 · 原画直连】业务方自有 Bucket 中的原始视频原封不动，兼容 MP4 直接由终端拿短期 Presigned GET 走 HTTP 206 直连此处播放，不经过网关。"
+      clients: "【业务方与终端】后端携带自有 AK/SK 调管理 API（POST /api/play 直接指定 codec={h264,h265,remux}）；终端只拿 Presigned GET 或 AES-256-GCM 令牌；原控制台与 :8080 完全 0 改动。",
+      lb: "【入口 LB】多台无状态网关前置负载均衡，每 3s 探活 GET /api/health（DB 异常返 503 自动摘流），无需会话粘性。",
+      api: "【无状态网关集群 --role=api】测试集群双活部署于 10.19.1.93:8090 与 10.19.1.92:8090，共用同一 PLAY_TOKEN_SECRET；不跑 ffmpeg、零本地持久化，任意节点签出的播放令牌全集群互认。",
+      db: "【PostgreSQL 共享底座】10.19.1.91:5432/vod，仅 3 张极小表（零 Redis/MQ）：active_key 局部唯一索引防重、FOR UPDATE SKIP LOCKED 并发抢单、独立 AAD 加密任务凭据完结即清。",
+      worker: "【弹性 Worker 集群 --role=worker】双节点部署于 .93 与 .92（:8095/healthz），10s 心跳续租 + Fencing 防脑裂，45s 超时自动转移给健康节点，SIGTERM 优雅排空保证长视频转码零白跑。",
+      s3: "【现有 SeaweedFS S3 集群】多节点端点自动健康轮询；原画直通（direct_url）终端直连此处 206 播片，CMAF 切片分目录同桶存储并自然计入 80%/90% 水位线。"
     };
     const MODES = {
       all: {
-        active: ["n-console-old","n-end-player","n-biz-s3","n-biz-api","n-gw-api","n-gw-token","n-gw-core","n-s3-iam","n-s3-derived","n-s3-source"],
+        active: ["n-clients","n-lb","n-api-1","n-api-2","n-db","n-wk-1","n-wk-2","n-s3-iam","n-s3-data"],
         edges: [
-          { d: "M 371 62 L 371 16 L 914 16 L 914 60", c: "var(--c1)", m: "m-c1", lbl: "原有 S3 SDK 上传视频（0 改动，直连 SeaweedFS）", lx: 642, ly: 16, w: 300 },
-          { d: "M 204 226 L 274 226", c: "var(--c3)", m: "m-c3", lbl: "拿播放链", lx: 239, ly: 215, w: 58 },
-          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "AK/SK", lx: 502, ly: 184, w: 52 },
-          { d: "M 204 156 L 538 156", c: "var(--c2)", m: "m-c2", lbl: "CMAF 经网关代理 /api/p/{token}/*", lx: 371, ly: 155, w: 222 },
-          { d: "M 748 92 L 820 92", c: "var(--c2)", m: "m-c2", lbl: "IAM校验", lx: 784, ly: 82, w: 56 },
-          { d: "M 748 166 L 820 166", c: "var(--c2)", m: "m-c2", lbl: "代理/写入", lx: 784, ly: 156, w: 62 },
-          { d: "M 820 246 L 748 246", c: "var(--c1)", m: "m-c1", lbl: "Range拉源", lx: 784, ly: 236, w: 66 },
-          { d: "M 109 284 L 109 318 L 914 318 L 914 286", c: "var(--c1)", m: "m-c1", lbl: "原画直通 (direct_url)：终端拿 Presigned GET 直连 SeaweedFS (HTTP 206，不过网关)", lx: 512, ly: 318, w: 520 }
+          { d: "M 98 152 L 98 164", c: "var(--c2)", m: "m-c2", lbl: "HTTP", lx: 128, ly: 158, w: 42 },
+          { d: "M 182 210 L 208 210 L 208 112 L 240 112", c: "var(--c2)", m: "m-c2", lbl: "多活轮询", lx: 208, ly: 152, w: 62 },
+          { d: "M 182 228 L 240 228", c: "var(--c2)", m: "m-c2", lbl: "", lx: 0, ly: 0, w: 0 },
+          { d: "M 444 102 L 504 102", c: "var(--c1)", m: "m-c1", lbl: "入队/查态", lx: 474, ly: 91, w: 66 },
+          { d: "M 444 210 L 474 210 L 474 120 L 504 120", c: "var(--c1)", m: "m-c1", lbl: "", lx: 0, ly: 0, w: 0 },
+          { d: "M 567 154 L 567 164", c: "var(--c3)", m: "m-c3", lbl: "抢单", lx: 540, ly: 160, w: 40 },
+          { d: "M 697 154 L 697 164", c: "var(--c3)", m: "m-c3", lbl: "续租", lx: 724, ly: 160, w: 40 },
+          { d: "M 758 220 L 818 220", c: "var(--c3)", m: "m-c3", lbl: "拉源/写片", lx: 788, ly: 209, w: 66 },
+          { d: "M 343 64 L 343 16 L 913 16 L 913 62", c: "var(--c2)", m: "m-c2", lbl: "IAM 校验 · 懒探测 · CMAF 令牌代理拉 .m4s", lx: 628, ly: 16, w: 288 },
+          { d: "M 98 284 L 98 318 L 913 318 L 913 286", c: "var(--c1)", m: "m-c1", lbl: "原画直通 (direct_url)：终端拿 Presigned GET 直连 SeaweedFS (HTTP 206，不过网关)", lx: 506, ly: 318, w: 516 }
         ],
-        caption: "当前 v2.2 架构（10.19.1.93:8090）：API 网关与转码 Worker 同进程合设；原画直通直连 S3（不过网关），CMAF 流经 /api/p/{token}/* 代理。点击任意模块查看详情。"
+        caption: "v3.0 高可用解耦全景（2 台无状态 API 网关 + 2 台弹性 Worker 共享 PostgreSQL）：零 Redis/MQ，可线性横向扩展至 16 台物理机。点击任意模块看详情。"
       },
-      direct: {
-        active: ["n-end-player","n-biz-api","n-gw-api","n-gw-core","n-s3-iam","n-s3-source"],
+      job: {
+        active: ["n-clients","n-lb","n-api-1","n-db","n-wk-1","n-wk-2","n-s3-data"],
         edges: [
-          { d: "M 204 226 L 274 226", c: "var(--c3)", m: "m-c3", lbl: "① 请求播放", lx: 239, ly: 215, w: 68 },
-          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "② /api/play", lx: 502, ly: 156, w: 78 },
-          { d: "M 748 92 L 820 92", c: "var(--c2)", m: "m-c2", lbl: "③ Head校验", lx: 784, ly: 82, w: 72 },
-          { d: "M 820 246 L 748 246", c: "var(--c2)", m: "m-c2", lbl: "④ 首次探测", lx: 784, ly: 236, w: 70 },
-          { d: "M 109 284 L 109 318 L 914 318 L 914 286", c: "var(--c2)", m: "m-c2", lbl: "⑤ 终端直连 Presigned GET 走 HTTP 206 拖拽秒播（不过网关、零转码、零额外存储）", lx: 512, ly: 318, w: 512 }
+          { d: "M 182 210 L 208 210 L 208 112 L 240 112", c: "var(--c2)", m: "m-c2", lbl: "① transcode", lx: 208, ly: 152, w: 80 },
+          { d: "M 444 102 L 504 102", c: "var(--c1)", m: "m-c1", lbl: "② 密文入表", lx: 474, ly: 91, w: 72 },
+          { d: "M 567 154 L 567 164", c: "var(--err)", m: "m-err", lbl: "③ 宕机断租", lx: 534, ly: 160, w: 74 },
+          { d: "M 697 154 L 697 164", c: "var(--c3)", m: "m-c3", lbl: "④ 45s自动接管", lx: 734, ly: 160, w: 92 },
+          { d: "M 758 220 L 818 220", c: "var(--c3)", m: "m-c3", lbl: "⑤ 写片+清密文", lx: 788, ly: 209, w: 92 }
         ],
-        caption: "原画直通路径：首次 Range ffprobe 懒探测后签发短期 Presigned GET，视频流量完全直连 SeaweedFS S3，不经过网关。"
+        caption: "PG 分布式抢单与故障转移：FOR UPDATE SKIP LOCKED 严格防重；Worker-1 若突发宕机，45s 租约到期后 Worker-2 自动接管重跑，完结瞬间擦除 cred_cipher。"
       },
-      cmaf: {
-        active: ["n-end-player","n-biz-api","n-gw-api","n-gw-token","n-gw-core","n-s3-iam","n-s3-derived","n-s3-source"],
+      play: {
+        active: ["n-clients","n-lb","n-api-1","n-api-2","n-s3-iam","n-s3-data"],
         edges: [
-          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "① /transcode", lx: 502, ly: 184, w: 84 },
-          { d: "M 820 246 L 748 246", c: "var(--c1)", m: "m-c1", lbl: "② 流式拉源", lx: 784, ly: 236, w: 70 },
-          { d: "M 748 166 L 820 166", c: "var(--c2)", m: "m-c2", lbl: "③ 写/读分片", lx: 784, ly: 156, w: 74 },
-          { d: "M 204 156 L 538 156", c: "var(--c2)", m: "m-c2", lbl: "④ 终端免密钥拉流 GET /api/p/{token}/{cmaf|cmaf_h265|cmaf_remux}/*", lx: 371, ly: 155, w: 404 }
+          { d: "M 182 210 L 208 210 L 208 112 L 240 112", c: "var(--c2)", m: "m-c2", lbl: "① /api/play", lx: 208, ly: 152, w: 76 },
+          { d: "M 182 228 L 240 228", c: "var(--c2)", m: "m-c2", lbl: "② 跨节点播", lx: 210, ly: 217, w: 72 },
+          { d: "M 343 64 L 343 16 L 913 16 L 913 62", c: "var(--c2)", m: "m-c2", lbl: "③ 任意网关用同一密钥解 AES-GCM 令牌，流式代理 .m4s (1年缓存)", lx: 628, ly: 16, w: 408 },
+          { d: "M 98 284 L 98 318 L 913 318 L 913 286", c: "var(--c1)", m: "m-c1", lbl: "④ 原画直通 direct_url 直连 SeaweedFS :8333（不过网关）", lx: 506, ly: 318, w: 380 }
         ],
-        caption: "多编码 CMAF 路径（指定 h264/h265/remux + 自选 {原画,1080p,720p,360p}）：同进程 Worker 切片写回同桶；播放时 .m4s 经网关代理（后续可按需改 302 重定向直连 S3）。"
+        caption: "双活播放验证：Gateway-1 签出的 /api/p/{token}/* 链接直接发给 Gateway-2 同样 200 放行；任一网关故障，终端播放器无感知切换。"
       },
-      iam: {
-        active: ["n-biz-api","n-gw-api","n-s3-iam"],
+      upgrade: {
+        active: ["n-lb","n-api-1","n-api-2","n-db","n-wk-1","n-wk-2"],
         edges: [
-          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "① 租户A凭证", lx: 502, ly: 162, w: 78 },
-          { d: "M 748 92 L 820 92", c: "var(--err)", m: "m-err", lbl: "② 越权403", lx: 784, ly: 82, w: 66 },
-          { d: "M 538 112 L 484 112 L 484 252 L 466 252", c: "var(--err)", m: "m-err", lbl: "③ 透传403拒绝", lx: 432, ly: 146, w: 94 }
+          { d: "M 182 210 L 208 210 L 208 112 L 240 112", c: "var(--err)", m: "m-err", lbl: "摘流升级", lx: 208, ly: 152, w: 60 },
+          { d: "M 182 228 L 240 228", c: "var(--c2)", m: "m-c2", lbl: "全量承接", lx: 210, ly: 217, w: 60 },
+          { d: "M 697 154 L 697 164", c: "var(--c3)", m: "m-c3", lbl: "继续抢新单", lx: 734, ly: 160, w: 72 }
         ],
-        caption: "跨桶 IAM 拦截：网关不自建权限库，直接用请求携带的 AK/SK 调 SeaweedFS HeadObject / HeadBucket，越权访问他人桶立即由 SeaweedFS IAM 返回 403。"
+        caption: "零中断滚动发版：API 逐台重启不中断播放；Worker 收到 SIGTERM 停止抢新单并等手里 ffmpeg 跑完再退出（TimeoutStopSec=1800），长视频转码零白跑。"
       }
     };
-    const allNodes = ["n-console-old","n-end-player","n-biz-s3","n-biz-api","n-gw-api","n-gw-token","n-gw-core","n-s3-iam","n-s3-derived","n-s3-source"];
+    const allNodes = ["n-clients","n-lb","n-api-1","n-api-2","n-db","n-wk-1","n-wk-2","n-s3-iam","n-s3-data"];
     const edgesGroup = document.getElementById("edges");
     const captionEl = document.getElementById("caption");
     const modeBtns = document.querySelectorAll(".mode-btn");
@@ -269,7 +268,6 @@
       html.setAttribute("data-theme", next);
       ev.target.textContent = next === "dark" ? "切换浅色" : "切换深色";
     });
-
     function renderMode(mode) {
       const cfg = MODES[mode];
       modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
@@ -280,16 +278,18 @@
         p.setAttribute("d", e.d); p.setAttribute("fill", "none"); p.setAttribute("stroke", e.c);
         p.setAttribute("stroke-width", "1.9"); p.setAttribute("marker-end", `url(#${e.m})`); p.setAttribute("class", "edge-anim");
         edgesGroup.appendChild(p);
-        const r = document.createElementNS(svgNS, "rect");
-        r.setAttribute("x", String(e.lx - e.w / 2)); r.setAttribute("y", String(e.ly - 10));
-        r.setAttribute("width", String(e.w)); r.setAttribute("height", "19"); r.setAttribute("rx", "4");
-        r.setAttribute("fill", "var(--card)"); r.setAttribute("stroke", e.c); r.setAttribute("stroke-opacity", "0.45"); r.setAttribute("stroke-width", "0.9");
-        edgesGroup.appendChild(r);
-        const t = document.createElementNS(svgNS, "text");
-        t.setAttribute("x", String(e.lx)); t.setAttribute("y", String(e.ly + 4));
-        t.setAttribute("text-anchor", "middle"); t.setAttribute("font-size", "12"); t.setAttribute("font-weight", "600");
-        t.setAttribute("fill", "var(--fg)"); t.textContent = e.lbl;
-        edgesGroup.appendChild(t);
+        if (e.lbl) {
+          const r = document.createElementNS(svgNS, "rect");
+          r.setAttribute("x", String(e.lx - e.w / 2)); r.setAttribute("y", String(e.ly - 10));
+          r.setAttribute("width", String(e.w)); r.setAttribute("height", "19"); r.setAttribute("rx", "4");
+          r.setAttribute("fill", "var(--card)"); r.setAttribute("stroke", e.c); r.setAttribute("stroke-opacity", "0.45"); r.setAttribute("stroke-width", "0.9");
+          edgesGroup.appendChild(r);
+          const t = document.createElementNS(svgNS, "text");
+          t.setAttribute("x", String(e.lx)); t.setAttribute("y", String(e.ly + 4));
+          t.setAttribute("text-anchor", "middle"); t.setAttribute("font-size", "12"); t.setAttribute("font-weight", "600");
+          t.setAttribute("fill", "var(--fg)"); t.textContent = e.lbl;
+          edgesGroup.appendChild(t);
+        }
       });
       captionEl.textContent = cfg.caption;
     }
