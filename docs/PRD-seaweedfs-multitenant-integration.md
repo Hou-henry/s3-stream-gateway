@@ -2,7 +2,7 @@
 
 | 文档属性 | 内容 |
 | :--- | :--- |
-| **文档版本** | v2.1（控制台零改动 · 纯面向 S3 业务方） |
+| **文档版本** | v2.2（控制台零改动 · 支持 H.264/H.265/Remux + 自定义分辨率） |
 | **核心定位** | 在现有 SeaweedFS S3 之上旁路部署单个 Go 流媒体伴生服务，直接面向已有 S3 业务方开放 |
 | **已有系统改动量** | **自研控制台前端 0 改动、自研控制台后端 0 改动、SeaweedFS 存储内核 0 改动** |
 | **外部依赖增量** | **零新增中间件**（无 Redis、无 PostgreSQL、无租户凭证池） |
@@ -48,7 +48,7 @@ flowchart LR
 
 ### 2.2 业务方后端（加 1~2 个 HTTP 调用，约 20 行代码）
 - **获取播放地址**：把原本用 S3 SDK 本地签 Presigned URL 的逻辑，替换为调用 `POST /api/play`（Header 传自有 `X-S3-Access-Key` / `X-S3-Secret-Key`），将结果原样返回给业务前端。
-- **按需触发转码**：若返回 `mode: "needs_transcode"`（如 MKV/MOV/HEVC 10-bit）或业务需要弱网多清晰度 ABR，调用 `POST /api/transcode`（`mode: "remux"` 无损秒封 或 `"h264"` 双档软编），并轮询 `POST /api/transcode/status`。
+- **按需触发转码**：若返回 `mode: "needs_transcode"`（如 MKV/MOV/HEVC 10-bit）或业务需要弱网多清晰度 ABR / H.265 省流，调用 `POST /api/transcode`（`mode: "remux" | "h264" | "h265"`，并可自由传入 `resolutions` 如 `["original","1080p","720p","360p"]` 任意组合），再轮询 `POST /api/transcode/status`。
 
 ### 2.3 业务方前端 / App 播放对接
 - `mode == "direct"`：**0 改动**，原生 `<video src={direct_url} />` 直接播放。
@@ -67,11 +67,11 @@ flowchart LR
 | :--- | :--- | :--- |
 | `GET /docs` | 在线交互式接口文档（支持页面直接调试） | HTML（零外部 CDN，内网直开） |
 | `GET /openapi.json` | OpenAPI 3.0.3 标准规范（可导入 Postman/Apifox） | JSON |
-| `GET /api/health` | 服务健康检查、活跃 S3 节点与编码器配置 | `{ status, s3_endpoint, encoder, concurrency, ffmpeg_threads }` |
-| `POST /api/play` | 首次懒探测 + 智能播放决策（返回直连或加密 CMAF 链接） | 入：`{ bucket, object_key, prefer?, viewer_id?, ttl_sec? }`<br>出：`{ mode, direct_url, dash_url, hls_url, thumb_url, subtitles, media, progress }` |
-| `POST /api/transcode` | 触发异步 CMAF 转码（`remux` 无损封装 / `h264` 多清晰度） | 入：`{ bucket, object_key, mode?, force? }`<br>出：`202` + `{ id, etag, mode, status, progress }` |
-| `POST /api/transcode/status` | 查询转码进度（校验桶访问权防越权） | 入：`{ bucket, object_key }`<br>出：`{ id, status, mode, progress, derived_bytes, encode_sec, error }` |
-| `DELETE /api/derived` | 删源视频后清理 `.stream-media/{etag}/` 回收容量 | 入：`{ bucket, object_key, etag? }`<br>出：`{ deleted_index, gc_objects }` |
+| `GET /api/health` | 服务健康检查、活跃 S3 节点、`h264/h265` 编码器与支持分辨率列表 | `{ status, s3_endpoint, encoders, supported_modes, supported_resolutions }` |
+| `POST /api/play` | 首次懒探测 + 智能播放决策（支持指定 `codec` 返回对应编码流） | 入：`{ bucket, object_key, prefer?, codec?, viewer_id?, ttl_sec? }`<br>出：`{ mode, active_codec, direct_url, dash_url, hls_url, streams, thumb_url, subtitles, media, progress }` |
+| `POST /api/transcode` | 触发异步 CMAF 转码（`remux` / `h264` / `h265` + 自由勾选分辨率） | 入：`{ bucket, object_key, mode?, resolutions?: ["original","1080p","720p","360p"], force? }`<br>出：`202` + `{ id, etag, mode, status, resolved_resolutions, renditions }` |
+| `POST /api/transcode/status` | 查询转码进度（支持按 `mode` 筛选 + 返回全量 `streams` 映射） | 入：`{ bucket, object_key, mode? }`<br>出：`{ id, status, mode, progress, derived_bytes, encode_sec, streams, error }` |
+| `DELETE /api/derived` | 删源视频后清理 `.stream-media/{etag}/`（支持按编码单独清理） | 入：`{ bucket, object_key, etag?, mode?: "all"\|"h264"\|"h265"\|"remux" }`<br>出：`{ deleted_index, gc_objects }` |
 | `POST /api/progress` | 保存终端观看断点（支持按 `viewer_id` 区分用户） | 入：`{ bucket, object_key, viewer_id?, position, duration }` |
 | `GET /api/p/{token}/{path...}` | 终端无状态 CMAF / 字幕 / 封面数据面（无需 AK/SK 头） | 解密验证后透传 `{bucket}/.stream-media/{etag}/{path}`，支持 206 与长缓存 |
 

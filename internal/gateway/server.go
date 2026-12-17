@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,11 +74,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":                "ok",
 		"service":               "s3-stream-gateway",
-		"version":               "2.1",
+		"version":               "2.2",
 		"s3_endpoint":           s.s3f.ActiveEndpoint(),
 		"s3_public_endpoint":    s.cfg.S3PublicEndpoint,
 		"derived_prefix":        s.cfg.DerivedPrefix,
 		"encoder":               s.tc.EncoderName(),
+		"encoders":              s.tc.Encoders(),
+		"supported_modes":       []string{"remux", "h264", "h265"},
+		"supported_resolutions": []string{"original", "1080p", "720p", "360p"},
 		"transcode_concurrency": s.cfg.TranscodeConcurrency,
 		"ffmpeg_threads":        s.cfg.FFmpegThreads,
 		"docs_url":              s.baseURL(r) + "/docs",
@@ -114,7 +118,7 @@ func (s *Server) validateObjectInput(bucket, key string) (string, string, error)
 }
 
 // ensureIndexed verifies tenant S3 permission via HeadObject and lazily probes on first access or ETag change.
-func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key string, ak, sk string) (*MediaRecord, int, string) {
+func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key, ak, sk string) (*MediaRecord, int, string) {
 	info, err := s3c.HeadObject(ctx, bucket, key)
 	if err != nil {
 		code, msg := ClassifyS3Error(err)
@@ -123,18 +127,31 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key s
 
 	existing, err := s.db.Get(bucket, key)
 	if err == nil && existing.ETag == info.ETag && existing.SizeBytes == info.Size {
-		// Re-check S3 derived manifests if DB says none (handles DB rebuild / out-of-band derived cache)
-		if existing.CMAFStatus == "none" {
-			if mode := s.detectReadyCMAF(ctx, s3c, bucket, info.ETag); mode != "" {
-				existing.CMAFStatus = "ready"
-				existing.CMAFMode = mode
-				existing.CMAFProgress = 100
-				_ = s.db.UpdateCMAF(bucket, info.ETag, "ready", mode, 100, existing.DerivedBytes, existing.EncodeSec, "")
+		if existing.Streams == nil {
+			existing.Streams = map[string]StreamState{}
+		}
+		// Backfill any derived streams that already exist in S3 (e.g., after DB rebuild)
+		for _, mode := range []string{"h264", "h265", "remux"} {
+			if st, ok := existing.Streams[mode]; ok && st.Status == "ready" {
+				continue
+			}
+			if s.hasReadyManifest(ctx, s3c, bucket, info.ETag, mode) {
+				st := existing.Streams[mode]
+				st.Mode = mode
+				st.Status = "ready"
+				st.Progress = 100
+				if smap, uerr := s.db.UpdateStreamState(bucket, info.ETag, st); uerr == nil {
+					existing.Streams = smap
+					existing.CMAFStatus = "ready"
+					if existing.CMAFMode == "" {
+						existing.CMAFMode = mode
+					}
+					existing.CMAFProgress = 100
+				}
 			}
 		}
 		if !existing.HasThumb && existing.VideoCodec != "" {
-			thumbKey := fmt.Sprintf("%s/%s/thumb.jpg", s.cfg.DerivedPrefix, existing.ETag)
-			if s3c.Exists(ctx, bucket, thumbKey) {
+			if s3c.Exists(ctx, bucket, fmt.Sprintf("%s/%s/thumb.jpg", s.cfg.DerivedPrefix, existing.ETag)) {
 				existing.HasThumb = true
 				_ = s.db.SetHasThumb(bucket, existing.ETag, true)
 			}
@@ -153,13 +170,23 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key s
 		pr = &probe.Result{Subtitles: []probe.SubtitleTrack{}}
 	}
 
+	streams := map[string]StreamState{}
 	cmafStatus := "none"
 	cmafMode := ""
 	cmafProgress := 0
-	if mode := s.detectReadyCMAF(ctx, s3c, bucket, info.ETag); mode != "" {
-		cmafStatus = "ready"
-		cmafMode = mode
-		cmafProgress = 100
+	for _, mode := range []string{"h264", "h265", "remux"} {
+		if s.hasReadyManifest(ctx, s3c, bucket, info.ETag, mode) {
+			streams[mode] = StreamState{
+				Mode:     mode,
+				Status:   "ready",
+				Progress: 100,
+			}
+			cmafStatus = "ready"
+			cmafProgress = 100
+			if cmafMode == "" {
+				cmafMode = mode
+			}
+		}
 	}
 	hasThumb := s3c.Exists(ctx, bucket, fmt.Sprintf("%s/%s/thumb.jpg", s.cfg.DerivedPrefix, info.ETag))
 
@@ -184,12 +211,12 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key s
 		CMAFStatus:    cmafStatus,
 		CMAFMode:      cmafMode,
 		CMAFProgress:  cmafProgress,
+		Streams:       streams,
 	}
 	if err := s.db.Upsert(rec); err != nil {
 		return nil, http.StatusInternalServerError, "failed to save media metadata"
 	}
 
-	// Kick off non-blocking background thumbnail extraction on first play
 	if !hasThumb && rec.VideoCodec != "" {
 		cp := *rec
 		go func(mediaCopy MediaRecord, keyA, keyS string) {
@@ -206,14 +233,8 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key s
 	return rec, http.StatusOK, ""
 }
 
-func (s *Server) detectReadyCMAF(ctx context.Context, s3c *TenantS3, bucket, etag string) string {
-	if s3c.Exists(ctx, bucket, fmt.Sprintf("%s/%s/cmaf/manifest.mpd", s.cfg.DerivedPrefix, etag)) {
-		return "h264"
-	}
-	if s3c.Exists(ctx, bucket, fmt.Sprintf("%s/%s/cmaf_remux/manifest.mpd", s.cfg.DerivedPrefix, etag)) {
-		return "remux"
-	}
-	return ""
+func (s *Server) hasReadyManifest(ctx context.Context, s3c *TenantS3, bucket, etag, mode string) bool {
+	return s3c.Exists(ctx, bucket, fmt.Sprintf("%s/%s/%s/manifest.mpd", s.cfg.DerivedPrefix, etag, ModeSubDir(mode)))
 }
 
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
@@ -227,8 +248,9 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		Bucket    string `json:"bucket"`
 		ObjectKey string `json:"object_key"`
 		Prefer    string `json:"prefer"`    // auto | direct | cmaf
+		Codec     string `json:"codec"`     // optional: h264 | h265 | remux
 		ViewerID  string `json:"viewer_id"` // optional per-end-user resume tracking
-		TTLSec    int    `json:"ttl_sec"`   // optional token & presign TTL in seconds (60..86400)
+		TTLSec    int    `json:"ttl_sec"`   // optional token & presign TTL (60..86400)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -237,6 +259,10 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	bucket, key, err := s.validateObjectInput(req.Bucket, req.ObjectKey)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !IsValidMode(req.Codec) {
+		writeErr(w, http.StatusBadRequest, "unsupported codec; allowed values: h264, h265, remux")
 		return
 	}
 
@@ -271,16 +297,60 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := s.baseURL(r)
-	var dashURL, hlsURL, thumbURL string
+	var thumbURL string
 	if rec.HasThumb {
 		thumbURL = fmt.Sprintf("%s/api/p/%s/thumb.jpg", base, token)
 	}
 
-	hasCMAF := rec.CMAFStatus == "ready"
-	if hasCMAF {
-		dir := ModeSubDir(rec.CMAFMode)
-		dashURL = fmt.Sprintf("%s/api/p/%s/%s/manifest.mpd", base, token, dir)
-		hlsURL = fmt.Sprintf("%s/api/p/%s/%s/master.m3u8", base, token, dir)
+	type playStreamResp struct {
+		Mode         string      `json:"mode"`
+		Status       string      `json:"status"`
+		DashURL      string      `json:"dash_url"`
+		HLSURL       string      `json:"hls_url"`
+		Encoder      string      `json:"encoder,omitempty"`
+		Resolutions  []string    `json:"resolutions,omitempty"`
+		Renditions   []Rendition `json:"renditions,omitempty"`
+		DerivedBytes int64       `json:"derived_bytes"`
+		EncodeSec    float64     `json:"encode_sec"`
+	}
+	readyStreams := map[string]playStreamResp{}
+	for _, mName := range []string{"h264", "h265", "remux"} {
+		if sst, ok := rec.Streams[mName]; ok && sst.Status == "ready" {
+			dir := ModeSubDir(mName)
+			readyStreams[mName] = playStreamResp{
+				Mode:         mName,
+				Status:       "ready",
+				DashURL:      fmt.Sprintf("%s/api/p/%s/%s/manifest.mpd", base, token, dir),
+				HLSURL:       fmt.Sprintf("%s/api/p/%s/%s/master.m3u8", base, token, dir),
+				Encoder:      sst.Encoder,
+				Resolutions:  sst.Resolutions,
+				Renditions:   sst.Renditions,
+				DerivedBytes: sst.DerivedBytes,
+				EncodeSec:    sst.EncodeSec,
+			}
+		}
+	}
+
+	activeCodec := ""
+	if strings.TrimSpace(req.Codec) != "" {
+		want := NormalizeMode(req.Codec)
+		if _, ok := readyStreams[want]; ok {
+			activeCodec = want
+		}
+	}
+	if activeCodec == "" {
+		for _, mName := range []string{"h264", "h265", "remux"} {
+			if _, ok := readyStreams[mName]; ok {
+				activeCodec = mName
+				break
+			}
+		}
+	}
+
+	var dashURL, hlsURL string
+	if activeCodec != "" {
+		dashURL = readyStreams[activeCodec].DashURL
+		hlsURL = readyStreams[activeCodec].HLSURL
 	}
 
 	type subResp struct {
@@ -290,6 +360,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		URL   string `json:"url"`
 	}
 	subs := make([]subResp, 0)
+	hasCMAF := len(readyStreams) > 0
 	if hasCMAF && len(rec.Subtitles) > 0 {
 		for _, sub := range rec.Subtitles {
 			subKey := fmt.Sprintf("%s/%s/subs/sub_%d.vtt", s.cfg.DerivedPrefix, rec.ETag, sub.Index)
@@ -311,6 +382,8 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		mode = "cmaf"
 	case prefer == "direct" && rec.CanDirectPlay:
 		mode = "direct"
+	case strings.TrimSpace(req.Codec) != "" && activeCodec != "":
+		mode = "cmaf"
 	case hasCMAF && !rec.CanDirectPlay:
 		mode = "cmaf"
 	case rec.CanDirectPlay:
@@ -324,17 +397,19 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	prog, _ := s.db.GetProgress(rec.ID, req.ViewerID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mode":            mode,
-		"direct_url":      directURL,
-		"dash_url":        dashURL,
-		"hls_url":         hlsURL,
-		"thumb_url":       thumbURL,
-		"subtitles":       subs,
-		"can_remux":       CanRemuxSource(rec),
-		"expires_at":      expAt.Format(time.RFC3339),
-		"derived_prefix":  fmt.Sprintf("%s/%s/", s.cfg.DerivedPrefix, rec.ETag),
-		"progress":        prog,
-		"media":           rec,
+		"mode":           mode,
+		"active_codec":   activeCodec,
+		"direct_url":     directURL,
+		"dash_url":       dashURL,
+		"hls_url":        hlsURL,
+		"streams":        readyStreams,
+		"thumb_url":      thumbURL,
+		"subtitles":      subs,
+		"can_remux":      CanRemuxSource(rec),
+		"expires_at":     expAt.Format(time.RFC3339),
+		"derived_prefix": fmt.Sprintf("%s/%s/", s.cfg.DerivedPrefix, rec.ETag),
+		"progress":       prog,
+		"media":          rec,
 	})
 }
 
@@ -346,10 +421,11 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Bucket    string `json:"bucket"`
-		ObjectKey string `json:"object_key"`
-		Mode      string `json:"mode"`  // h264 | remux
-		Force     bool   `json:"force"` // re-run even if ready
+		Bucket      string   `json:"bucket"`
+		ObjectKey   string   `json:"object_key"`
+		Mode        string   `json:"mode"`        // h264 | h265 | remux
+		Resolutions []string `json:"resolutions"` // subset of ["original", "1080p", "720p", "360p"]
+		Force       bool     `json:"force"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -360,6 +436,10 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !IsValidMode(req.Mode) {
+		writeErr(w, http.StatusBadRequest, "unsupported mode; allowed values: h264, h265, remux")
+		return
+	}
 
 	rec, code, errMsg := s.ensureIndexed(r.Context(), s3c, bucket, key, ak, sk)
 	if code != http.StatusOK {
@@ -368,41 +448,56 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mode := NormalizeMode(req.Mode)
-	if rec.CMAFStatus == "ready" && rec.CMAFMode == mode && !req.Force {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id":            rec.ID,
-			"bucket":        rec.Bucket,
-			"object_key":    rec.ObjectKey,
-			"etag":          rec.ETag,
-			"mode":          rec.CMAFMode,
-			"status":        "ready",
-			"progress":      100,
-			"derived_bytes": rec.DerivedBytes,
-			"encode_sec":    rec.EncodeSec,
-			"message":       "already ready (pass force: true to re-encode)",
-		})
+	renditions, resolvedLabels, err := BuildCustomLadder(rec, mode, req.Resolutions)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	started, err := s.tc.Enqueue(rec, mode, ak, sk)
+	if cur, exists := rec.Streams[mode]; exists && cur.Status == "ready" && !req.Force {
+		// Reuse ready output only if resolutions match (or caller didn't specify custom resolutions)
+		if len(req.Resolutions) == 0 || slices.Equal(cur.Resolutions, resolvedLabels) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":                   rec.ID,
+				"bucket":               rec.Bucket,
+				"object_key":           rec.ObjectKey,
+				"etag":                 rec.ETag,
+				"mode":                 mode,
+				"status":               "ready",
+				"progress":             100,
+				"encoder":              cur.Encoder,
+				"resolved_resolutions": cur.Resolutions,
+				"renditions":           cur.Renditions,
+				"derived_bytes":        cur.DerivedBytes,
+				"encode_sec":           cur.EncodeSec,
+				"message":              "already ready (pass force: true or choose different resolutions to re-encode)",
+			})
+			return
+		}
+	}
+
+	started, labels, rends, err := s.tc.Enqueue(rec, mode, req.Resolutions, ak, sk)
 	if err != nil {
-		if strings.Contains(err.Error(), "does not support lossless remux") {
+		if strings.Contains(err.Error(), "does not support") || strings.Contains(err.Error(), "only supports") || strings.Contains(err.Error(), "unsupported resolution") {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
+	_ = renditions
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"id":         rec.ID,
-		"bucket":     rec.Bucket,
-		"object_key": rec.ObjectKey,
-		"etag":       rec.ETag,
-		"mode":       mode,
-		"status":     "queued",
-		"started":    started,
-		"progress":   0,
+		"id":                   rec.ID,
+		"bucket":               rec.Bucket,
+		"object_key":           rec.ObjectKey,
+		"etag":                 rec.ETag,
+		"mode":                 mode,
+		"status":               "queued",
+		"started":              started,
+		"progress":             0,
+		"resolved_resolutions": labels,
+		"renditions":           rends,
 	})
 }
 
@@ -416,6 +511,7 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Bucket    string `json:"bucket"`
 		ObjectKey string `json:"object_key"`
+		Mode      string `json:"mode"` // optional: filter top-level fields to h264 | h265 | remux
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -426,8 +522,11 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !IsValidMode(req.Mode) {
+		writeErr(w, http.StatusBadRequest, "unsupported mode; allowed values: h264, h265, remux")
+		return
+	}
 
-	// Verify tenant still has S3 access to this object
 	if _, err := s3c.HeadObject(r.Context(), bucket, key); err != nil {
 		code, em := ClassifyS3Error(err)
 		writeErr(w, code, em)
@@ -442,6 +541,7 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 			"object_key": key,
 			"status":     "none",
 			"progress":   0,
+			"streams":    map[string]StreamState{},
 		})
 		return
 	}
@@ -450,7 +550,7 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"id":            rec.ID,
 		"bucket":        rec.Bucket,
 		"object_key":    rec.ObjectKey,
@@ -461,7 +561,32 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 		"derived_bytes": rec.DerivedBytes,
 		"encode_sec":    rec.EncodeSec,
 		"error":         rec.CMAFError,
-	})
+		"streams":       rec.Streams,
+	}
+
+	if strings.TrimSpace(req.Mode) != "" {
+		want := NormalizeMode(req.Mode)
+		if sst, exists := rec.Streams[want]; exists {
+			resp["status"] = sst.Status
+			resp["mode"] = sst.Mode
+			resp["progress"] = sst.Progress
+			resp["encoder"] = sst.Encoder
+			resp["resolutions"] = sst.Resolutions
+			resp["renditions"] = sst.Renditions
+			resp["derived_bytes"] = sst.DerivedBytes
+			resp["encode_sec"] = sst.EncodeSec
+			resp["error"] = sst.Error
+		} else {
+			resp["status"] = "none"
+			resp["mode"] = want
+			resp["progress"] = 0
+			resp["derived_bytes"] = 0
+			resp["encode_sec"] = 0
+			resp["error"] = ""
+		}
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
@@ -474,7 +599,8 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Bucket    string `json:"bucket"`
 		ObjectKey string `json:"object_key"`
-		ETag      string `json:"etag"` // optional fallback if object was already deleted & not in local DB
+		ETag      string `json:"etag"`
+		Mode      string `json:"mode"` // optional: "" or "all" deletes everything; "h264"|"h265"|"remux" deletes only that codec dir
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -491,7 +617,12 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify tenant has bucket permission via SeaweedFS IAM even if source object is already deleted
+	modeFilter := strings.ToLower(strings.TrimSpace(req.Mode))
+	if modeFilter != "" && modeFilter != "all" && !IsValidMode(modeFilter) {
+		writeErr(w, http.StatusBadRequest, "unsupported mode; allowed values: all, h264, h265, remux")
+		return
+	}
+
 	if err := s3c.HeadBucket(r.Context(), bucket); err != nil {
 		code, em := ClassifyS3Error(err)
 		writeErr(w, code, em)
@@ -499,14 +630,12 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	}
 
 	etag := CleanETag(req.ETag)
-	deletedIndex := false
+	var existing *MediaRecord
 	if key != "" {
 		if rec, err := s.db.Get(bucket, key); err == nil {
+			existing = rec
 			if etag == "" {
 				etag = rec.ETag
-			}
-			if err := s.db.Delete(rec.ID); err == nil {
-				deletedIndex = true
 			}
 		} else if etag == "" {
 			if info, herr := s3c.HeadObject(r.Context(), bucket, key); herr == nil {
@@ -517,11 +646,40 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 
 	if etag == "" || strings.Contains(etag, "/") || strings.Contains(etag, "..") {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"deleted_index": deletedIndex,
+			"deleted_index": false,
 			"gc_objects":    0,
 			"message":       "no matching derived etag found",
 		})
 		return
+	}
+
+	// Selective per-codec cleanup
+	if modeFilter != "" && modeFilter != "all" {
+		normMode := NormalizeMode(modeFilter)
+		prefix := fmt.Sprintf("%s/%s/%s/", s.cfg.DerivedPrefix, etag, ModeSubDir(normMode))
+		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
+		if derr != nil {
+			code, em := ClassifyS3Error(derr)
+			writeErr(w, code, em)
+			return
+		}
+		_, _ = s.db.RemoveStreamState(bucket, etag, normMode)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"bucket":        bucket,
+			"etag":          etag,
+			"mode":          normMode,
+			"deleted_index": false,
+			"gc_objects":    del,
+		})
+		return
+	}
+
+	// Full cleanup (source deleted or clearing all derived artifacts)
+	deletedIndex := false
+	if existing != nil {
+		if err := s.db.Delete(existing.ID); err == nil {
+			deletedIndex = true
+		}
 	}
 
 	gcCount := 0
@@ -539,6 +697,7 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bucket":        bucket,
 		"etag":          etag,
+		"mode":          "all",
 		"deleted_index": deletedIndex,
 		"gc_objects":    gcCount,
 	})
@@ -602,8 +761,7 @@ func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 
 	payload, err := s.tokens.Open(token)
 	if err != nil {
-		status := http.StatusUnauthorized
-		writeErr(w, status, err.Error())
+		writeErr(w, http.StatusUnauthorized, err.Error())
 		return
 	}
 
