@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>S3 Stream Gateway (v2.2) — 当前系统架构图</title>
+  <style>
+    :root {
+      --bg: #0b0e14; --card: #121722; --surface2: #181f2e; --border: rgba(255,255,255,0.12);
+      --fg: #eef2f7; --muted: #94a3b8; --primary: #38bdf8; --primary-fg: #0b0e14;
+      --c1: #60a5fa; --c2: #10b981; --c3: #f59e0b; --err: #f43f5e;
+    }
+    html[data-theme="light"] {
+      --bg: #f6f8fb; --card: #ffffff; --surface2: #f1f5f9; --border: rgba(15,23,42,0.12);
+      --fg: #0f172a; --muted: #475569; --primary: #0284c7; --primary-fg: #ffffff;
+      --c1: #2563eb; --c2: #059669; --c3: #d97706; --err: #e11d48;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; font-size: 14px; line-height: 1.6; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 24px 48px; }
+    .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    .head h1 { margin: 0; font-size: 18px; }
+    .head .sub { font-size: 12.5px; color: var(--muted); }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .btn { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+    .btn:hover { border-color: var(--primary); }
+    .btn.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+    .canvas { width: 100%; overflow-x: auto; }
+    svg { width: 100%; min-width: 820px; height: auto; display: block; }
+    @keyframes flowDash { from { stroke-dashoffset: 28; } to { stroke-dashoffset: 0; } }
+    .edge-anim { stroke-dasharray: 7 7; animation: flowDash 0.9s linear infinite; }
+    .arch-node { cursor: pointer; transition: opacity 0.2s ease; }
+    .caption { margin-top: 12px; padding: 10px 12px; border-radius: 9px; background: var(--surface2); border: 1px solid var(--border); font-size: 12.5px; color: var(--muted); }
+    .notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+    @media (max-width: 820px) { .notes { grid-template-columns: 1fr; } }
+    .note-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; }
+    .note-card strong { display: block; margin-bottom: 4px; font-size: 13px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div>
+        <h1>S3 Stream Gateway (v2.2) — 当前系统架构图</h1>
+        <div class="sub">多租户 SeaweedFS S3 伴生流媒体网关 · H.264 / H.265 / Remux · 自选分辨率 · 零控制台改动</div>
+      </div>
+      <button class="btn" id="theme-btn">切换浅色</button>
+    </div>
+
+    <div class="panel">
+      <div class="toolbar">
+        <div class="tabs">
+          <button class="btn mode-btn" data-mode="all">① v2.2 全景</button>
+          <button class="btn mode-btn" data-mode="direct">② 原画直通 (不过网关)</button>
+          <button class="btn mode-btn" data-mode="cmaf">③ 多编码 CMAF (过网关)</button>
+          <button class="btn mode-btn" data-mode="iam">④ 跨桶 IAM 拦截 (403)</button>
+        </div>
+        <div class="legend">
+          <span><i class="sw" style="background:var(--c1)"></i>原有系统（0 改动）</span>
+          <span><i class="sw" style="background:var(--c2)"></i>新增 Gateway + Worker（同进程合设）</span>
+          <span><i class="sw" style="background:var(--c3)"></i>业务方轻量接入</span>
+        </div>
+      </div>
+
+      <div class="canvas">
+        <svg viewBox="0 0 1020 340" aria-label="S3 Stream Gateway v2.2 当前架构图">
+          <defs>
+            <marker id="m-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c1)" /></marker>
+            <marker id="m-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c2)" /></marker>
+            <marker id="m-c3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c3)" /></marker>
+            <marker id="m-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--err)" /></marker>
+          </defs>
+
+          <rect x="6" y="34" width="206" height="260" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
+          <text x="16" y="53" font-size="12" font-weight="700" fill="var(--c1)">1. 终端 &amp; 原有控制台</text>
+
+          <rect x="268" y="34" width="206" height="260" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
+          <text x="278" y="53" font-size="12" font-weight="700" fill="var(--c1)">2. 业务方后端（已有）</text>
+
+          <rect x="532" y="34" width="224" height="260" rx="10" fill="var(--card)" stroke="var(--c2)" stroke-width="1.8" />
+          <rect x="532" y="34" width="224" height="260" rx="10" fill="var(--c2)" fill-opacity="0.08" />
+          <text x="542" y="53" font-size="12" font-weight="700" fill="var(--c2)">3. 新增 · Gateway :8090</text>
+          <rect x="706" y="40" width="42" height="17" rx="4" fill="var(--c2)" />
+          <text x="727" y="52" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">v2.2</text>
+
+          <rect x="814" y="34" width="200" height="260" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-opacity="0.45" stroke-width="1.2" />
+          <text x="824" y="53" font-size="12" font-weight="700" fill="var(--c1)">4. SeaweedFS S3 :8333</text>
+
+          <g id="n-console-old" class="arch-node" data-key="console-old">
+            <rect x="16" y="64" width="186" height="66" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.1" stroke-dasharray="4 3" />
+            <rect x="16" y="64" width="186" height="66" rx="8" fill="var(--c1)" fill-opacity="0.08" />
+            <text x="26" y="83" font-size="12" font-weight="700" fill="var(--fg)">自研控制台 &amp; 旧 :8080</text>
+            <text x="26" y="102" font-size="12" fill="var(--muted)">前后端 0 改动 · 互不干扰</text>
+            <text x="26" y="120" font-size="12" fill="var(--muted)">80%/90% 水位线照常告警</text>
+          </g>
+
+          <g id="n-end-player" class="arch-node" data-key="end-player">
+            <rect x="16" y="142" width="186" height="140" rx="8" fill="var(--card)" stroke="var(--c3)" stroke-width="1.5" stroke-dasharray="5 3" />
+            <rect x="16" y="142" width="186" height="140" rx="8" fill="var(--c3)" fill-opacity="0.10" />
+            <text x="26" y="162" font-size="12" font-weight="700" fill="var(--c3)">业务方终端 / 内置试播</text>
+            <text x="26" y="183" font-size="12" fill="var(--fg)">direct: 原生 &lt;video&gt; 直连</text>
+            <text x="26" y="203" font-size="12" fill="var(--muted)">cmaf: Shaka / Safari HLS</text>
+            <text x="26" y="223" font-size="12" fill="var(--muted)">H.264 / H.265 / 清晰度切</text>
+            <text x="26" y="243" font-size="12" fill="var(--muted)">iOS AVPlayer / ExoPlayer</text>
+            <text x="26" y="268" font-size="12" font-weight="700" fill="var(--c2)">永不接触明文 AK / SK</text>
+          </g>
+
+          <g id="n-biz-s3" class="arch-node" data-key="biz-s3">
+            <rect x="278" y="64" width="186" height="66" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
+            <rect x="278" y="64" width="186" height="66" rx="8" fill="var(--c1)" fill-opacity="0.10" />
+            <text x="288" y="83" font-size="12" font-weight="700" fill="var(--fg)">原有 S3 SDK 上传 (0改)</text>
+            <text x="288" y="102" font-size="12" fill="var(--muted)">原路径上传 · 零数据迁移</text>
+            <text x="288" y="120" font-size="12" fill="var(--muted)">列桶忽略 .stream-media/</text>
+          </g>
+
+          <g id="n-biz-api" class="arch-node" data-key="biz-api">
+            <rect x="278" y="168" width="186" height="114" rx="8" fill="var(--card)" stroke="var(--c3)" stroke-width="1.5" stroke-dasharray="5 3" />
+            <rect x="278" y="168" width="186" height="114" rx="8" fill="var(--c3)" fill-opacity="0.11" />
+            <text x="288" y="187" font-size="12" font-weight="700" fill="var(--c3)">业务后端调用 (~20行)</text>
+            <text x="288" y="207" font-size="12" fill="var(--fg)">Header 带自有 AK / SK</text>
+            <text x="288" y="226" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">POST /play {codec}</text>
+            <text x="288" y="245" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">POST /transcode</text>
+            <text x="288" y="264" font-size="12" font-family="ui-monospace, monospace" fill="var(--muted)">DEL  /derived {mode}</text>
+          </g>
+
+          <g id="n-gw-api" class="arch-node" data-key="gw-api">
+            <rect x="542" y="64" width="204" height="62" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
+            <rect x="542" y="64" width="204" height="62" rx="8" fill="var(--c2)" fill-opacity="0.14" />
+            <text x="552" y="83" font-size="12" font-weight="700" fill="var(--c2)">管理 API + 分Tab /docs</text>
+            <text x="552" y="101" font-size="12" fill="var(--muted)">内置 Shaka · 独立响应面板</text>
+            <text x="552" y="118" font-size="12" fill="var(--muted)">按请求建 S3Client · 零池</text>
+          </g>
+
+          <g id="n-gw-token" class="arch-node" data-key="gw-token">
+            <rect x="542" y="136" width="204" height="66" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
+            <rect x="542" y="136" width="204" height="66" rx="8" fill="var(--c2)" fill-opacity="0.14" />
+            <text x="552" y="155" font-size="12" font-weight="700" fill="var(--c2)">AES-256-GCM 播放代理</text>
+            <text x="552" y="173" font-size="12" font-family="ui-monospace, monospace" fill="var(--fg)">/api/p/{token}/*</text>
+            <text x="552" y="191" font-size="12" fill="var(--muted)">CMAF 经此代理 · 1年缓存</text>
+          </g>
+
+          <g id="n-gw-core" class="arch-node" data-key="gw-core">
+            <rect x="542" y="212" width="204" height="70" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" />
+            <rect x="542" y="212" width="204" height="70" rx="8" fill="var(--c2)" fill-opacity="0.14" />
+            <text x="552" y="231" font-size="12" font-weight="700" fill="var(--c2)">同进程 Worker + SQLite</text>
+            <text x="552" y="249" font-size="12" fill="var(--fg)">H.264 / H.265 / Remux</text>
+            <text x="552" y="267" font-size="12" fill="var(--muted)">原画·1080·720·360p 限核</text>
+          </g>
+
+          <g id="n-s3-iam" class="arch-node" data-key="s3-iam">
+            <rect x="824" y="64" width="180" height="54" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
+            <rect x="824" y="64" width="180" height="54" rx="8" fill="var(--c1)" fill-opacity="0.10" />
+            <text x="834" y="83" font-size="12" font-weight="700" fill="var(--fg)">SeaweedFS IAM 门禁</text>
+            <text x="834" y="102" font-size="12" fill="var(--muted)">按租户 AK/SK 硬隔离</text>
+          </g>
+
+          <g id="n-s3-derived" class="arch-node" data-key="s3-derived">
+            <rect x="824" y="128" width="180" height="72" rx="8" fill="var(--card)" stroke="var(--c2)" stroke-width="1.6" />
+            <rect x="824" y="128" width="180" height="72" rx="8" fill="var(--c2)" fill-opacity="0.14" />
+            <text x="834" y="147" font-size="12" font-weight="700" fill="var(--c2)">.stream-media/{etag}/</text>
+            <text x="834" y="166" font-size="12" font-family="ui-monospace, monospace" fill="var(--fg)">cmaf/ h265/ remux/</text>
+            <text x="834" y="185" font-size="12" fill="var(--muted)">多编码共存 · 计入水位</text>
+          </g>
+
+          <g id="n-s3-source" class="arch-node" data-key="s3-source">
+            <rect x="824" y="212" width="180" height="70" rx="8" fill="var(--card)" stroke="var(--c1)" stroke-width="1.2" />
+            <rect x="824" y="212" width="180" height="70" rx="8" fill="var(--c1)" fill-opacity="0.10" />
+            <text x="834" y="231" font-size="12" font-weight="700" fill="var(--fg)">业务方自有 Bucket</text>
+            <text x="834" y="250" font-size="12" fill="var(--muted)">原有 MP4 / MKV 母带</text>
+            <text x="834" y="269" font-size="12" fill="var(--muted)">原画直通 206 直连此处</text>
+          </g>
+
+          <g id="edges"></g>
+        </svg>
+      </div>
+      <div class="caption" id="caption"></div>
+    </div>
+
+    <div class="notes">
+      <div class="note-card">
+        <strong>① 视频流是否经过网关？</strong>
+        <code>direct_url</code> 原画直通直接连 SeaweedFS <code>:8333</code>（不过网关）；CMAF（<code>dash_url / hls_url</code>）目前经网关 <code>/api/p/{token}/*</code> 代理转发，后续可在 S3 开启 CORS 后改为 302 重定向直连卸载 99%+ 流量。
+      </div>
+      <div class="note-card">
+        <strong>② 网关与 Worker 是否耦合？</strong>
+        当前为单进程合设（HTTP 网关 + SQLite WAL + 内存转码协程池），无 Redis / 无外部 DB，部署最简；后续多节点横向扩充 H.265 算力时可演进为 <code>--role=api|worker</code> 解耦架构。
+      </div>
+      <div class="note-card">
+        <strong>③ 编码与分辨率能力（v2.2）</strong>
+        支持 <code>h264</code> / <code>h265</code>（省 ~35% 码率 + RFC 6381 <code>hvc1</code>）/ <code>remux</code> 分目录共存，自由勾选 <code>{原画, 1080p, 720p, 360p}</code> 并自动防上采样与去重。
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const INFO = {
+      "console-old": "【原有 0 改动】自研控制台前后端完全不动，原 10.19.1.93:8080 演示服务完全不动；80%/90% 容量水位线告警继续生效。",
+      "end-player": "【业务方终端 / 内置试播】原画直通由 <video> 直连 S3；CMAF 经本地内置 Shaka Player（DASH）或 Safari 原生 HLS 播放，支持实时切换 H.264/H.265 与清晰度 ABR/锁档，全程永不接触 AK/SK。",
+      "biz-s3": "【原有 0 改动】业务方继续用现有 S3 SDK 往自己 Bucket 传视频；仅需在列桶遍历时忽略 .stream-media/ 前缀。",
+      "biz-api": "【业务方轻量接入】后端携带自有 AK/SK 调用：POST /api/play 直接指定 codec={h264,h265,remux}（已移除冗余 prefer）；POST /api/transcode 自由勾选分辨率；DELETE /api/derived 按编码精准清理。",
+      "gw-api": "【新增 :8090（同进程合设）】单二进制零 CGO，内置零外网 CDN 的分接口 Tab 调试台（每接口独立配置与响应面板 + 内置 Shaka）与 OpenAPI 3.0.3，按请求建 S3Client 无凭证池。",
+      "gw-token": "【CMAF 播放代理（当前过网关）】AES-256-GCM 无状态加密令牌锁定单桶单 ETag，网关解密后流式代理 .m4s（1 年 immutable 缓存，AK/SK 吊销秒失效）；后续高流量时可切为 302 重定向直连 S3。",
+      "gw-core": "【同进程转码 Worker + SQLite】当前与 API 网关耦合在同一进程：Range ffprobe 懒探测 + 内存协程池执行 H.264/H.265/Remux 与 {原画,1080p,720p,360p} 限核转码；后续多节点扩容可拆 --role=api|worker。",
+      "s3-iam": "【原有 SeaweedFS IAM】租户 A 用自己的 AK/SK 尝试操作租户 B 的桶会被 SeaweedFS 直接 403 拦截，充当底层多租户隔离硬防线。",
+      "s3-derived": "【新增桶内多编码前缀】派生产物分目录存于业务方自有桶 .stream-media/{etag}/{cmaf,cmaf_h265,cmaf_remux}/，同片可共存多编码，自动计入容量水位，支持按 mode 单独清理。",
+      "s3-source": "【原有 0 迁移 · 原画直连】业务方自有 Bucket 中的原始视频原封不动，兼容 MP4 直接由终端拿短期 Presigned GET 走 HTTP 206 直连此处播放，不经过网关。"
+    };
+    const MODES = {
+      all: {
+        active: ["n-console-old","n-end-player","n-biz-s3","n-biz-api","n-gw-api","n-gw-token","n-gw-core","n-s3-iam","n-s3-derived","n-s3-source"],
+        edges: [
+          { d: "M 371 62 L 371 16 L 914 16 L 914 60", c: "var(--c1)", m: "m-c1", lbl: "原有 S3 SDK 上传视频（0 改动，直连 SeaweedFS）", lx: 642, ly: 16, w: 300 },
+          { d: "M 204 226 L 274 226", c: "var(--c3)", m: "m-c3", lbl: "拿播放链", lx: 239, ly: 215, w: 58 },
+          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "AK/SK", lx: 502, ly: 184, w: 52 },
+          { d: "M 204 156 L 538 156", c: "var(--c2)", m: "m-c2", lbl: "CMAF 经网关代理 /api/p/{token}/*", lx: 371, ly: 155, w: 222 },
+          { d: "M 748 92 L 820 92", c: "var(--c2)", m: "m-c2", lbl: "IAM校验", lx: 784, ly: 82, w: 56 },
+          { d: "M 748 166 L 820 166", c: "var(--c2)", m: "m-c2", lbl: "代理/写入", lx: 784, ly: 156, w: 62 },
+          { d: "M 820 246 L 748 246", c: "var(--c1)", m: "m-c1", lbl: "Range拉源", lx: 784, ly: 236, w: 66 },
+          { d: "M 109 284 L 109 318 L 914 318 L 914 286", c: "var(--c1)", m: "m-c1", lbl: "原画直通 (direct_url)：终端拿 Presigned GET 直连 SeaweedFS (HTTP 206，不过网关)", lx: 512, ly: 318, w: 520 }
+        ],
+        caption: "当前 v2.2 架构（10.19.1.93:8090）：API 网关与转码 Worker 同进程合设；原画直通直连 S3（不过网关），CMAF 流经 /api/p/{token}/* 代理。点击任意模块查看详情。"
+      },
+      direct: {
+        active: ["n-end-player","n-biz-api","n-gw-api","n-gw-core","n-s3-iam","n-s3-source"],
+        edges: [
+          { d: "M 204 226 L 274 226", c: "var(--c3)", m: "m-c3", lbl: "① 请求播放", lx: 239, ly: 215, w: 68 },
+          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "② /api/play", lx: 502, ly: 156, w: 78 },
+          { d: "M 748 92 L 820 92", c: "var(--c2)", m: "m-c2", lbl: "③ Head校验", lx: 784, ly: 82, w: 72 },
+          { d: "M 820 246 L 748 246", c: "var(--c2)", m: "m-c2", lbl: "④ 首次探测", lx: 784, ly: 236, w: 70 },
+          { d: "M 109 284 L 109 318 L 914 318 L 914 286", c: "var(--c2)", m: "m-c2", lbl: "⑤ 终端直连 Presigned GET 走 HTTP 206 拖拽秒播（不过网关、零转码、零额外存储）", lx: 512, ly: 318, w: 512 }
+        ],
+        caption: "原画直通路径：首次 Range ffprobe 懒探测后签发短期 Presigned GET，视频流量完全直连 SeaweedFS S3，不经过网关。"
+      },
+      cmaf: {
+        active: ["n-end-player","n-biz-api","n-gw-api","n-gw-token","n-gw-core","n-s3-iam","n-s3-derived","n-s3-source"],
+        edges: [
+          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "① /transcode", lx: 502, ly: 184, w: 84 },
+          { d: "M 820 246 L 748 246", c: "var(--c1)", m: "m-c1", lbl: "② 流式拉源", lx: 784, ly: 236, w: 70 },
+          { d: "M 748 166 L 820 166", c: "var(--c2)", m: "m-c2", lbl: "③ 写/读分片", lx: 784, ly: 156, w: 74 },
+          { d: "M 204 156 L 538 156", c: "var(--c2)", m: "m-c2", lbl: "④ 终端免密钥拉流 GET /api/p/{token}/{cmaf|cmaf_h265|cmaf_remux}/*", lx: 371, ly: 155, w: 404 }
+        ],
+        caption: "多编码 CMAF 路径（指定 h264/h265/remux + 自选 {原画,1080p,720p,360p}）：同进程 Worker 切片写回同桶；播放时 .m4s 经网关代理（后续可按需改 302 重定向直连 S3）。"
+      },
+      iam: {
+        active: ["n-biz-api","n-gw-api","n-s3-iam"],
+        edges: [
+          { d: "M 466 226 L 502 226 L 502 94 L 538 94", c: "var(--c3)", m: "m-c3", lbl: "① 租户A凭证", lx: 502, ly: 162, w: 78 },
+          { d: "M 748 92 L 820 92", c: "var(--err)", m: "m-err", lbl: "② 越权403", lx: 784, ly: 82, w: 66 },
+          { d: "M 538 112 L 484 112 L 484 252 L 466 252", c: "var(--err)", m: "m-err", lbl: "③ 透传403拒绝", lx: 432, ly: 146, w: 94 }
+        ],
+        caption: "跨桶 IAM 拦截：网关不自建权限库，直接用请求携带的 AK/SK 调 SeaweedFS HeadObject / HeadBucket，越权访问他人桶立即由 SeaweedFS IAM 返回 403。"
+      }
+    };
+    const allNodes = ["n-console-old","n-end-player","n-biz-s3","n-biz-api","n-gw-api","n-gw-token","n-gw-core","n-s3-iam","n-s3-derived","n-s3-source"];
+    const edgesGroup = document.getElementById("edges");
+    const captionEl = document.getElementById("caption");
+    const modeBtns = document.querySelectorAll(".mode-btn");
+    const svgNS = "http://www.w3.org/2000/svg";
+
+    document.getElementById("theme-btn").addEventListener("click", (ev) => {
+      const html = document.documentElement;
+      const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      html.setAttribute("data-theme", next);
+      ev.target.textContent = next === "dark" ? "切换浅色" : "切换深色";
+    });
+
+    function renderMode(mode) {
+      const cfg = MODES[mode];
+      modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+      allNodes.forEach((id) => { const el = document.getElementById(id); if (el) el.style.opacity = cfg.active.includes(id) ? "1" : "0.24"; });
+      edgesGroup.innerHTML = "";
+      cfg.edges.forEach((e) => {
+        const p = document.createElementNS(svgNS, "path");
+        p.setAttribute("d", e.d); p.setAttribute("fill", "none"); p.setAttribute("stroke", e.c);
+        p.setAttribute("stroke-width", "1.9"); p.setAttribute("marker-end", `url(#${e.m})`); p.setAttribute("class", "edge-anim");
+        edgesGroup.appendChild(p);
+        const r = document.createElementNS(svgNS, "rect");
+        r.setAttribute("x", String(e.lx - e.w / 2)); r.setAttribute("y", String(e.ly - 10));
+        r.setAttribute("width", String(e.w)); r.setAttribute("height", "19"); r.setAttribute("rx", "4");
+        r.setAttribute("fill", "var(--card)"); r.setAttribute("stroke", e.c); r.setAttribute("stroke-opacity", "0.45"); r.setAttribute("stroke-width", "0.9");
+        edgesGroup.appendChild(r);
+        const t = document.createElementNS(svgNS, "text");
+        t.setAttribute("x", String(e.lx)); t.setAttribute("y", String(e.ly + 4));
+        t.setAttribute("text-anchor", "middle"); t.setAttribute("font-size", "12"); t.setAttribute("font-weight", "600");
+        t.setAttribute("fill", "var(--fg)"); t.textContent = e.lbl;
+        edgesGroup.appendChild(t);
+      });
+      captionEl.textContent = cfg.caption;
+    }
+    modeBtns.forEach((b) => b.addEventListener("click", () => renderMode(b.dataset.mode)));
+    document.querySelectorAll(".arch-node").forEach((n) => {
+      n.addEventListener("click", () => { if (INFO[n.dataset.key]) captionEl.textContent = INFO[n.dataset.key]; });
+    });
+    renderMode("all");
+  </script>
+</body>
+</html>
