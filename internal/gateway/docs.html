@@ -151,8 +151,12 @@
     .ep-tab { padding: 7px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: border-color .15s, background .15s; }
     .ep-tab:hover { border-color: var(--primary); }
     .ep-tab.active { background: rgba(56,189,248,0.14); border-color: var(--primary); color: var(--fg); box-shadow: inset 0 0 0 1px rgba(56,189,248,0.25); }
-    .ep-pane { display: none; padding: 14px 16px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); }
+    .ep-workbench { border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); overflow: hidden; }
+    .ep-pane { display: none; padding: 14px 16px; }
     .ep-pane.active { display: block; }
+    .ep-resp-box { padding: 11px 16px 14px; border-top: 1px dashed var(--border-strong); background: var(--surface); }
+    .ep-resp-box .resp-meta { margin-top: 0; }
+    .ep-resp-box pre { max-height: 260px; }
     .ep-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
     .ep-pane-desc { font-size: 12.5px; color: var(--muted); margin: 2px 0 0; }
     .ep-pane-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
@@ -276,6 +280,8 @@
           </button>
         </div>
 
+        <!-- Unified endpoint workbench: active endpoint config + its own response directly underneath -->
+        <div class="ep-workbench">
         <!-- Tab 1: POST /api/play -->
         <div class="ep-pane active" id="pane-play">
           <div class="ep-pane-head">
@@ -455,6 +461,21 @@
           </div>
         </div>
 
+        <!-- Per-endpoint response viewer placed directly inside active endpoint panel -->
+        <div class="ep-resp-box" id="ep-resp-box">
+          <div class="resp-meta mono">
+            <div id="pg-meta">就绪：点击上方发送按钮调用当前接口</div>
+            <div class="bar-group">
+              <button type="button" class="btn sm" onclick="toggleReqPreview()" id="btn-toggle-req" style="display:none;">查看请求体</button>
+              <button type="button" class="btn sm" onclick="toggleRespCollapse()" id="btn-toggle-resp">收起响应</button>
+              <button type="button" class="btn sm" onclick="copyRespJSON()">复制响应 JSON</button>
+            </div>
+          </div>
+          <pre id="pg-req-preview" style="display:none; max-height:160px;"></pre>
+          <pre id="pg-resp">// 当前接口响应将直接显示在此处</pre>
+        </div>
+        </div>
+
         <div class="poll-banner" id="pg-poll-banner">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="spinner"></span>
@@ -507,16 +528,6 @@
             </div>
           </div>
         </div>
-
-        <div class="resp-meta mono">
-          <div id="pg-meta">就绪：点击上方任意接口按钮发起实时请求</div>
-          <div class="bar-group">
-            <button class="btn sm" onclick="toggleReqPreview()" id="btn-toggle-req" style="display:none;">查看请求体</button>
-            <button class="btn sm" onclick="copyRespJSON()">复制响应 JSON</button>
-          </div>
-        </div>
-        <pre id="pg-req-preview" style="display:none; max-height:180px;"></pre>
-        <pre id="pg-resp">// 点击上方按钮发起真实请求，此处展示响应 JSON</pre>
       </section>
 
       <section class="card" id="ep-health">
@@ -610,7 +621,9 @@
       pollTargetMode: "",
       statsTimer: null,
       rememberedRes: ["1080p", "720p"],
-      lastReqText: "",
+      activeEp: "play",
+      epResp: {},
+      respCollapsed: false,
     };
 
     const themeBtn = document.getElementById("theme-toggle");
@@ -673,8 +686,52 @@
     }
 
     function switchEndpointTab(ep) {
+      STATE.activeEp = ep;
       document.querySelectorAll(".ep-tab").forEach((t) => t.classList.toggle("active", t.dataset.ep === ep));
       document.querySelectorAll(".ep-pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + ep));
+      renderEndpointResponse(ep);
+    }
+
+    function epKeyFromPath(path) {
+      if (path === "/api/play") return "play";
+      if (path === "/api/transcode") return "transcode";
+      if (path === "/api/transcode/status") return "status";
+      if (path === "/api/derived") return "derived";
+      if (path === "/api/progress") return "progress";
+      if (path === "/api/health") return "health";
+      return STATE.activeEp || "play";
+    }
+
+    function renderEndpointResponse(ep) {
+      const rec = STATE.epResp[ep];
+      const metaEl = document.getElementById("pg-meta");
+      const reqEl = document.getElementById("pg-req-preview");
+      const reqBtn = document.getElementById("btn-toggle-req");
+      const respEl = document.getElementById("pg-resp");
+      if (!rec) {
+        metaEl.textContent = "就绪：点击上方发送按钮调用当前接口";
+        reqEl.textContent = "";
+        reqEl.style.display = "none";
+        reqBtn.style.display = "none";
+        reqBtn.textContent = "查看请求体";
+        respEl.textContent = "// 当前接口响应将直接显示在此处";
+      } else {
+        metaEl.innerHTML = rec.metaHtml;
+        reqEl.textContent = rec.reqText || "";
+        reqBtn.style.display = rec.reqText ? "inline-flex" : "none";
+        if (!rec.reqText) {
+          reqEl.style.display = "none";
+          reqBtn.textContent = "查看请求体";
+        }
+        respEl.textContent = rec.respText;
+      }
+      respEl.style.display = STATE.respCollapsed ? "none" : "block";
+    }
+
+    function toggleRespCollapse() {
+      STATE.respCollapsed = !STATE.respCollapsed;
+      document.getElementById("pg-resp").style.display = STATE.respCollapsed ? "none" : "block";
+      document.getElementById("btn-toggle-resp").textContent = STATE.respCollapsed ? "展开响应" : "收起响应";
     }
 
     function rememberResSelection() {
@@ -847,21 +904,29 @@ resp, err := http.DefaultClient.Do(req)`
 
     async function callApi(method, path, bodyObj, needAuth = true, silent = false) {
       const common = getCommonInputs();
+      const epKey = epKeyFromPath(path);
       const headers = {};
       if (bodyObj) headers["Content-Type"] = "application/json";
       if (needAuth) {
         if (!common.ak || !common.sk) {
-          document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请先填写公共区的 X-S3-Access-Key 和 X-S3-Secret-Key</span>';
+          const errHtml = '<span style="color:var(--red)">请先填写公共区的 X-S3-Access-Key 和 X-S3-Secret-Key</span>';
+          STATE.epResp[epKey] = { metaHtml: errHtml, reqText: "", respText: "// 缺少认证请求头" };
+          if (STATE.activeEp === epKey) renderEndpointResponse(epKey);
           return null;
         }
         headers["X-S3-Access-Key"] = common.ak;
         headers["X-S3-Secret-Key"] = common.sk;
       }
+      const reqText = method + " " + path + (bodyObj ? "\n" + JSON.stringify(bodyObj, null, 2) : "");
       if (!silent) {
-        STATE.lastReqText = method + " " + path + (bodyObj ? "\n" + JSON.stringify(bodyObj, null, 2) : "");
-        document.getElementById("pg-req-preview").textContent = STATE.lastReqText;
-        document.getElementById("btn-toggle-req").style.display = "inline-flex";
-        document.getElementById("pg-meta").textContent = "请求中: " + method + " " + path + " ...";
+        STATE.respCollapsed = false;
+        document.getElementById("btn-toggle-resp").textContent = "收起响应";
+        STATE.epResp[epKey] = {
+          metaHtml: "请求中: " + escHtml(method + " " + path) + " ...",
+          reqText,
+          respText: "// 等待服务端返回...",
+        };
+        if (STATE.activeEp === epKey) renderEndpointResponse(epKey);
       }
       const t0 = performance.now();
       try {
@@ -875,13 +940,17 @@ resp, err := http.DefaultClient.Do(req)`
         let data = null;
         try { data = JSON.parse(text); } catch { data = text; }
         const okCol = res.ok ? "var(--green)" : "var(--red)";
-        document.getElementById("pg-meta").innerHTML =
+        const metaHtml =
           '<strong style="color:' + okCol + '">HTTP ' + res.status + '</strong> · ' + ms + ' ms · ' + escHtml(method + ' ' + path) +
           (silent ? ' <span class="muted">(自动轮询)</span>' : '');
-        document.getElementById("pg-resp").textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+        const respText = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+        STATE.epResp[epKey] = { metaHtml, reqText, respText };
+        if (STATE.activeEp === epKey) renderEndpointResponse(epKey);
         return { ok: res.ok, status: res.status, data };
       } catch (err) {
-        document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请求异常: ' + escHtml(err.message) + '</span>';
+        const metaHtml = '<span style="color:var(--red)">请求异常: ' + escHtml(err.message) + '</span>';
+        STATE.epResp[epKey] = { metaHtml, reqText, respText: "// " + err.message };
+        if (STATE.activeEp === epKey) renderEndpointResponse(epKey);
         return null;
       }
     }
@@ -1640,6 +1709,10 @@ resp, err := http.DefaultClient.Do(req)`
           if (STATE.activeSource && STATE.activeSource.codec === scope) {
             await destroyShaka();
             STATE.activeSource = null;
+            document.getElementById("pg-preview-title").textContent = "原地试播器（当前流已清理，请重新选择视频流）";
+            document.getElementById("pg-active-badge").textContent = "未加载";
+            renderQualitySwitcher(null);
+            updateTelemetry();
           }
           if (STATE.lastPlay) renderSourceSwitcher(STATE.lastPlay);
         }
