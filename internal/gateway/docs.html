@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>S3 Stream Gateway — 在线接口文档与调试台</title>
+  <style>
+    :root {
+      --bg: #0b0e14; --surface: #121722; --surface2: #181f2e; --border: rgba(255,255,255,0.10);
+      --fg: #eef2f7; --muted: #94a3b8; --primary: #38bdf8; --green: #10b981;
+      --amber: #f59e0b; --red: #f43f5e; --violet: #a78bfa; --codebg: #090c12;
+    }
+    html[data-theme="light"] {
+      --bg: #f6f8fb; --surface: #ffffff; --surface2: #f1f5f9; --border: rgba(15,23,42,0.10);
+      --fg: #0f172a; --muted: #475569; --primary: #0284c7; --green: #059669;
+      --amber: #d97706; --red: #e11d48; --violet: #7c3aed; --codebg: #0f172a;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; font-size: 14px; line-height: 1.6; }
+    code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar { position: sticky; top: 0; z-index: 20; background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo { width: 32px; height: 32px; border-radius: 8px; background: var(--primary); color: #fff; font-weight: 800; display: grid; place-items: center; font-size: 13px; }
+    .brand h1 { margin: 0; font-size: 16px; }
+    .brand .sub { font-size: 12px; color: var(--muted); }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: var(--surface2); border: 1px solid var(--border); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
+    .btn { padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+    .btn:hover { border-color: var(--primary); text-decoration: none; }
+    .btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .btn.danger { background: rgba(244,63,94,0.14); color: var(--red); border-color: rgba(244,63,94,0.35); }
+    .layout { max-width: 1360px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 22px; align-items: start; }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .sidebar { position: static !important; } }
+    .sidebar { position: sticky; top: 74px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .nav-title { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 6px; }
+    .nav-title:first-child { margin-top: 0; }
+    .nav-link { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px; color: var(--fg); font-size: 12.5px; }
+    .nav-link:hover { background: var(--surface2); text-decoration: none; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
+    .card h2 { margin: 0 0 8px; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .card h3 { margin: 14px 0 6px; font-size: 13.5px; }
+    .muted { color: var(--muted); }
+    .m-badge { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 800; font-family: ui-monospace, monospace; }
+    .m-GET { background: rgba(56,189,248,0.16); color: var(--primary); }
+    .m-POST { background: rgba(16,185,129,0.16); color: var(--green); }
+    .m-DELETE { background: rgba(244,63,94,0.16); color: var(--red); }
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 780px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .input, select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 13px; }
+    pre { margin: 8px 0 0; padding: 12px 14px; border-radius: 9px; background: var(--codebg); color: #e2e8f0; overflow-x: auto; border: 1px solid var(--border); line-height: 1.5; }
+    .code-head { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12.5px; }
+    th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .step-box { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .step-num { font-size: 11px; font-weight: 800; color: var(--primary); }
+    .tab-bar { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 4px; }
+    .tab-btn { padding: 5px 10px; border-radius: 6px; font-size: 12px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); cursor: pointer; }
+    .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .try-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    .resp-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; }
+    .preview-box { margin-top: 12px; padding: 12px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); }
+    video { width: 100%; max-height: 360px; border-radius: 8px; background: #000; }
+    .ep-path { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; }
+    .warn-note { padding: 10px 12px; border-radius: 8px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.32); font-size: 12.5px; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">S3</div>
+      <div>
+        <h1>S3 Stream Gateway — 在线接口文档</h1>
+        <div class="sub mono" id="base-url-sub">Loading...</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="pill mono" id="health-pill"><span class="dot"></span> 正在探测服务...</span>
+      <a class="btn" href="/openapi.json" target="_blank">OpenAPI 3.0 JSON ↗</a>
+      <button class="btn" id="theme-toggle">切换浅色</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="nav-title">接入指南</div>
+      <a class="nav-link" href="#quickstart">3 步快速接入</a>
+      <a class="nav-link" href="#playground">在线调试台 (Try It Out)</a>
+      <a class="nav-link" href="#sdk-examples">业务端调用示例</a>
+      <div class="nav-title">REST 接口参考</div>
+      <a class="nav-link" href="#ep-health"><span class="m-badge m-GET">GET</span> /api/health</a>
+      <a class="nav-link" href="#ep-play"><span class="m-badge m-POST">POST</span> /api/play</a>
+      <a class="nav-link" href="#ep-transcode"><span class="m-badge m-POST">POST</span> /api/transcode</a>
+      <a class="nav-link" href="#ep-status"><span class="m-badge m-POST">POST</span> /api/transcode/status</a>
+      <a class="nav-link" href="#ep-derived"><span class="m-badge m-DELETE">DEL</span> /api/derived</a>
+      <a class="nav-link" href="#ep-progress"><span class="m-badge m-POST">POST</span> /api/progress</a>
+      <a class="nav-link" href="#ep-proxy"><span class="m-badge m-GET">GET</span> /api/p/{token}/*</a>
+    </aside>
+
+    <main>
+      <section class="card" id="quickstart">
+        <h2>业务方 3 步快速接入（控制台零改动 · 纯 S3 权限直通）</h2>
+        <p class="muted" style="margin:0 0 12px;">
+          业务方无需迁移历史视频、无需申请新账号：继续用自己的 S3 SDK 往自己的 Bucket 传视频；播放时由<strong>业务方后端</strong>携带自有 <code>AK/SK</code> 调用本服务获取短期播放地址，再透传给前端/App 即可（终端永不接触明文密钥）。
+        </p>
+        <div class="grid3">
+          <div class="step-box">
+            <div class="step-num">STEP 1 · S3 上传保持不变</div>
+            <p style="margin:6px 0 0; font-size:12.5px;">继续使用现有 SeaweedFS S3 SDK 传视频。转码产物自动存于同桶隐藏目录 <code>.stream-media/{etag}/</code>（列桶时请跳过该前缀）。</p>
+          </div>
+          <div class="step-box">
+            <div class="step-num">STEP 2 · 后端调 POST /api/play</div>
+            <p style="margin:6px 0 0; font-size:12.5px;">Header 传业务方自有 <code>X-S3-Access-Key</code> 与 <code>X-S3-Secret-Key</code>，SeaweedFS IAM 自动校验桶权限，返回直连 <code>direct_url</code> 或加密令牌 <code>dash_url / hls_url</code>。</p>
+          </div>
+          <div class="step-box">
+            <div class="step-num">STEP 3 · 终端直接播</div>
+            <p style="margin:6px 0 0; font-size:12.5px;"><code>mode="direct"</code> 直接 <code>&lt;video src={direct_url}&gt;</code>；<code>mode="cmaf"</code> 交给 Shaka / hls.js / Safari / iOS AVPlayer / Android ExoPlayer。</p>
+          </div>
+        </div>
+        <div class="warn-note">
+          <strong>安全提示：</strong><code>X-S3-Access-Key / X-S3-Secret-Key</code> 仅由<strong>业务方后端</strong>在内网/HTTPS 调用管理接口时携带，切勿在终端浏览器 JS 中暴露；终端播放器仅使用 <code>/api/play</code> 返回的短期 <code>direct_url</code> 或 <code>/api/p/{token}/...</code>。
+        </div>
+      </section>
+
+      <section class="card" id="playground">
+        <h2>在线调试台（Try It Out · 实时调用当前集群）</h2>
+        <p class="muted" style="margin:0 0 12px;">填入测试账号的 S3 凭证与目标对象（仅保存在当前页面内存，刷新即清空），一键实测全链路接口并支持原地试播返回链接。</p>
+        <div class="grid2">
+          <div class="field">
+            <label>X-S3-Access-Key</label>
+            <input class="input mono" id="pg-ak" placeholder="例如 AKIA..." autocomplete="off" />
+          </div>
+          <div class="field">
+            <label>X-S3-Secret-Key</label>
+            <input class="input mono" id="pg-sk" type="password" placeholder="对应 S3 Secret Key" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label>bucket（业务方自有 Bucket）</label>
+            <input class="input mono" id="pg-bucket" value="stream-media-source" />
+          </div>
+          <div class="field">
+            <label>object_key（桶内视频对象路径）</label>
+            <input class="input mono" id="pg-key" placeholder="例如 demo.mp4 或 folder/movie.mkv" />
+          </div>
+        </div>
+        <div class="grid3" style="margin-top:10px;">
+          <div class="field">
+            <label>play.prefer（播放偏好）</label>
+            <select id="pg-prefer">
+              <option value="auto">auto（智能决策）</option>
+              <option value="direct">direct（优先原画直通）</option>
+              <option value="cmaf">cmaf（优先自适应流）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>transcode.mode（转码模式）</label>
+            <select id="pg-mode">
+              <option value="h264">h264（多清晰度软编）</option>
+              <option value="remux">remux（无损极速封装）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>viewer_id（可选断点用户 ID）</label>
+            <input class="input mono" id="pg-viewer" value="demo-user" />
+          </div>
+        </div>
+
+        <div class="try-bar">
+          <button class="btn primary" onclick="runPlay()">▶ POST /api/play</button>
+          <button class="btn" onclick="runTranscode(false)">⚡ POST /api/transcode</button>
+          <button class="btn" onclick="runStatus()">↻ POST /api/transcode/status</button>
+          <button class="btn" onclick="runHealth()">♥ GET /api/health</button>
+          <button class="btn danger" onclick="runDelete()">🗑 DELETE /api/derived</button>
+        </div>
+
+        <div class="resp-meta mono" id="pg-meta"></div>
+        <pre id="pg-resp">// 点击上方按钮发起真实请求，此处展示响应 JSON</pre>
+        <div class="preview-box" id="pg-preview" style="display:none;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:8px;">
+            <strong id="pg-preview-title">返回链接原地试播</strong>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;" id="pg-preview-links"></div>
+          </div>
+          <video id="pg-video" controls playsinline></video>
+        </div>
+      </section>
+
+      <section class="card" id="ep-health">
+        <h2><span class="m-badge m-GET">GET</span> <span class="ep-path">/api/health</span></h2>
+        <p class="muted" style="margin:0;">公共健康检查（无需鉴权），返回当前活跃 S3 节点、编码器、转码并发与线程限额。</p>
+        <pre class="mono">curl -sS <span class="js-base"></span>/api/health</pre>
+      </section>
+
+      <section class="card" id="ep-play">
+        <h2><span class="m-badge m-POST">POST</span> <span class="ep-path">/api/play</span></h2>
+        <p class="muted" style="margin:0;">核心入口。校验租户对 <code>bucket/object_key</code> 的读取权，首次访问通过 Range <code>ffprobe</code> 懒探测并后台抽封面，返回智能播放决策及终端可直接播放的链接。</p>
+        <table>
+          <thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">bucket</td><td class="mono">string</td><td>是</td><td>业务方自有 S3 Bucket</td></tr>
+            <tr><td class="mono">object_key</td><td class="mono">string</td><td>是</td><td>视频对象 Key（禁止以 <code>.stream-media/</code> 开头）</td></tr>
+            <tr><td class="mono">prefer</td><td class="mono">string</td><td>否</td><td><code>auto</code>（默认）/ <code>direct</code> / <code>cmaf</code></td></tr>
+            <tr><td class="mono">viewer_id</td><td class="mono">string</td><td>否</td><td>终端用户 ID，用于返回对应观看断点</td></tr>
+            <tr><td class="mono">ttl_sec</td><td class="mono">int</td><td>否</td><td>播放 URL 与令牌有效期（秒，范围 60~86400，默认 7200）</td></tr>
+          </tbody>
+        </table>
+        <h3>响应字段说明</h3>
+        <table>
+          <thead><tr><th>字段</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">mode</td><td><code>direct</code>（原画直通）/ <code>cmaf</code>（CMAF 就绪）/ <code>transcoding</code>（转码中）/ <code>needs_transcode</code>（不兼容直通且未转码）</td></tr>
+            <tr><td class="mono">direct_url</td><td>短期 S3 Presigned GET URL（浏览器直连 SeaweedFS HTTP 206 拖拽播放）</td></tr>
+            <tr><td class="mono">dash_url / hls_url</td><td>CMAF 就绪时返回的加密无状态地址（<code>/api/p/{token}/.../manifest.mpd</code> &amp; <code>master.m3u8</code>）</td></tr>
+            <tr><td class="mono">thumb_url / subtitles</td><td>封面图 URL 与内封提取的 WebVTT 字幕列表（同样使用加密短效令牌，无需 AK/SK）</td></tr>
+            <tr><td class="mono">can_remux</td><td>是否支持无损极速封装（<code>mode: "remux"</code>）</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="card" id="ep-transcode">
+        <h2><span class="m-badge m-POST">POST</span> <span class="ep-path">/api/transcode</span></h2>
+        <p class="muted" style="margin:0;">异步生成 CMAF（DASH + HLS 共用 fMP4 切片 + 独立 AAC 音轨 + WebVTT 字幕），产物回写至 <code>{bucket}/.stream-media/{etag}/</code>。</p>
+        <table>
+          <thead><tr><th>参数</th><th>类型</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">bucket / object_key</td><td class="mono">string</td><td>必填，目标源视频</td></tr>
+            <tr><td class="mono">mode</td><td class="mono">string</td><td><code>h264</code>（默认，libx264 多清晰度自适应流）/ <code>remux</code>（仅重封装 <code>-c:v copy</code>，限 8-bit H.264/HEVC，速度极快近零 CPU）</td></tr>
+            <tr><td class="mono">force</td><td class="mono">bool</td><td>默认 <code>false</code>；设为 <code>true</code> 可强制覆盖重跑</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="card" id="ep-status">
+        <h2><span class="m-badge m-POST">POST</span> <span class="ep-path">/api/transcode/status</span></h2>
+        <p class="muted" style="margin:0;">轮询转码进度（每次调用校验桶内源对象访问权，杜绝跨租户偷窥）。入参 <code>{ bucket, object_key }</code>，返回 <code>status</code>（none/queued/running/ready/failed）、<code>progress</code>（0~100）、<code>derived_bytes</code>、<code>encode_sec</code>。</p>
+      </section>
+
+      <section class="card" id="ep-derived">
+        <h2><span class="m-badge m-DELETE">DELETE</span> <span class="ep-path">/api/derived</span></h2>
+        <p class="muted" style="margin:0;">清理指定视频在 <code>{bucket}/.stream-media/{etag}/</code> 下的全部派生文件（释放容量）。支持在<strong>业务方已删除源视频后调用</strong>（校验桶权限后按本地索引或传入的 <code>etag</code> 批量删除）。</p>
+        <pre class="mono">curl -X DELETE <span class="js-base"></span>/api/derived \
+  -H "X-S3-Access-Key: &lt;AK&gt;" -H "X-S3-Secret-Key: &lt;SK&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"bucket":"my-bucket","object_key":"videos/demo.mkv"}'</pre>
+      </section>
+
+      <section class="card" id="ep-progress">
+        <h2><span class="m-badge m-POST">POST</span> <span class="ep-path">/api/progress</span></h2>
+        <p class="muted" style="margin:0;">保存终端用户观看断点：入参 <code>{ bucket, object_key, viewer_id, position, duration }</code>，下次调用 <code>POST /api/play</code> 传相同 <code>viewer_id</code> 时自动在 <code>progress.position</code> 中返回。</p>
+      </section>
+
+      <section class="card" id="ep-proxy">
+        <h2><span class="m-badge m-GET">GET / HEAD</span> <span class="ep-path">/api/p/{token}/{path...}</span></h2>
+        <p class="muted" style="margin:0;">终端无状态数据面（无需任何鉴权 Header）。服务端解密 AES-256-GCM 令牌并校验过期时间，仅放行 <code>{bucket}/.stream-media/{etag}/*</code> 范围，支持 HTTP 206 Range；<code>.m4s/.jpg/.vtt</code> 自动附带 1 年 <code>immutable</code> 缓存头，<code>.mpd/.m3u8</code> 缓存 300s。</p>
+      </section>
+
+      <section class="card" id="sdk-examples">
+        <h2>业务端代码接入示例</h2>
+        <div class="tab-bar">
+          <button class="tab-btn active" data-lang="curl">cURL</button>
+          <button class="tab-btn" data-lang="python">Python (后端)</button>
+          <button class="tab-btn" data-lang="go">Go (后端)</button>
+          <button class="tab-btn" data-lang="web">Web 前端 (Shaka / Safari)</button>
+        </div>
+        <div class="code-head">
+          <span class="muted mono" id="ex-caption">cURL 快速验证</span>
+          <button class="btn" onclick="copyExample()">复制代码</button>
+        </div>
+        <pre id="ex-code"></pre>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const BASE = window.location.origin;
+    document.getElementById("base-url-sub").textContent = BASE + " · OpenAPI 3.0.3 · Zero External CDN";
+    document.querySelectorAll(".js-base").forEach((el) => { el.textContent = BASE; });
+
+    const themeBtn = document.getElementById("theme-toggle");
+    themeBtn.addEventListener("click", () => {
+      const html = document.documentElement;
+      const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      html.setAttribute("data-theme", next);
+      themeBtn.textContent = next === "dark" ? "切换浅色" : "切换深色";
+    });
+
+    async function refreshHealthPill() {
+      try {
+        const res = await fetch("/api/health");
+        const data = await res.json();
+        document.getElementById("health-pill").innerHTML =
+          '<span class="dot"></span> ' + data.s3_endpoint + ' · ' + data.encoder + ' (并发 ' + data.transcode_concurrency + ' / ' + data.ffmpeg_threads + '核)';
+      } catch {
+        document.getElementById("health-pill").textContent = "健康检查失败";
+      }
+    }
+    refreshHealthPill();
+
+    const EXAMPLES = {
+      curl: {
+        cap: "cURL — 业务方后端获取播放地址 + 触发转码",
+        code: () => `# 1. 获取播放地址（首次访问自动懒探测）
+curl -sS -X POST ${BASE}/api/play \\
+  -H "X-S3-Access-Key: YOUR_AK" \\
+  -H "X-S3-Secret-Key: YOUR_SK" \\
+  -H "Content-Type: application/json" \\
+  -d '{"bucket":"your-bucket","object_key":"videos/demo.mp4","prefer":"auto"}'
+
+# 2. 若返回 needs_transcode 或需要多清晰度，触发转码（mode: remux | h264）
+curl -sS -X POST ${BASE}/api/transcode \\
+  -H "X-S3-Access-Key: YOUR_AK" \\
+  -H "X-S3-Secret-Key: YOUR_SK" \\
+  -H "Content-Type: application/json" \\
+  -d '{"bucket":"your-bucket","object_key":"videos/demo.mkv","mode":"remux"}'
+
+# 3. 轮询转码进度
+curl -sS -X POST ${BASE}/api/transcode/status \\
+  -H "X-S3-Access-Key: YOUR_AK" \\
+  -H "X-S3-Secret-Key: YOUR_SK" \\
+  -H "Content-Type: application/json" \\
+  -d '{"bucket":"your-bucket","object_key":"videos/demo.mkv"}'`
+      },
+      python: {
+        cap: "Python — 业务方后端封装示例（requests）",
+        code: () => `import requests
+
+GATEWAY = "${BASE}"
+HEADERS = {
+    "X-S3-Access-Key": "YOUR_S3_AK",
+    "X-S3-Secret-Key": "YOUR_S3_SK",
+}
+
+def get_play_info(bucket: str, object_key: str, viewer_id: str = ""):
+    r = requests.post(
+        f"{GATEWAY}/api/play",
+        headers=HEADERS,
+        json={"bucket": bucket, "object_key": object_key, "viewer_id": viewer_id},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()  # 直接透传给业务前端，不含明文 AK/SK
+
+def trigger_transcode(bucket: str, object_key: str, mode: str = "h264"):
+    r = requests.post(
+        f"{GATEWAY}/api/transcode",
+        headers=HEADERS,
+        json={"bucket": bucket, "object_key": object_key, "mode": mode},
+        timeout=15,
+    )
+    r.raise_for_status()
+    return r.json()`
+      },
+      go: {
+        cap: "Go — 业务方后端调用示例（net/http）",
+        code: () => `body := strings.NewReader('{"bucket":"your-bucket","object_key":"videos/demo.mp4"}')
+req, _ := http.NewRequest("POST", "${BASE}/api/play", body)
+req.Header.Set("Content-Type", "application/json")
+req.Header.Set("X-S3-Access-Key", ak)
+req.Header.Set("X-S3-Secret-Key", sk)
+
+resp, err := http.DefaultClient.Do(req)
+// 将 resp.Body 原样返回给业务前端（direct_url / dash_url / hls_url）`
+      },
+      web: {
+        cap: "Web 前端 — 拿到业务后端透传结果后自动适配播放",
+        code: () => `// playResp 为业务方后端调 /api/play 后透传给前端的 JSON
+async function playVideo(videoEl, playResp) {
+  if (playResp.mode === "direct") {
+    // 8-bit H.264 MP4：原生 <video> 直连 SeaweedFS S3 走 HTTP 206
+    videoEl.src = playResp.direct_url;
+    return videoEl.play();
+  }
+  if (playResp.mode === "cmaf") {
+    // Safari / iOS 原生支持 CMAF HLS
+    if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+      videoEl.src = playResp.hls_url;
+      return videoEl.play();
+    }
+    // Chrome / Edge / Firefox 使用 Shaka Player 播放 DASH
+    shaka.polyfill.installAll();
+    const player = new shaka.Player();
+    await player.attach(videoEl);
+    await player.load(playResp.dash_url);
+    for (const sub of playResp.subtitles || []) {
+      await player.addTextTrackAsync(sub.url, sub.lang || "und", "subtitles", "text/vtt", undefined, sub.title);
+    }
+    return videoEl.play();
+  }
+}`
+      }
+    };
+
+    function renderExample(lang) {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.lang === lang));
+      document.getElementById("ex-caption").textContent = EXAMPLES[lang].cap;
+      document.getElementById("ex-code").textContent = EXAMPLES[lang].code();
+    }
+    document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => renderExample(b.dataset.lang)));
+    renderExample("curl");
+
+    function copyExample() {
+      navigator.clipboard?.writeText(document.getElementById("ex-code").textContent);
+    }
+
+    function getInputs() {
+      return {
+        ak: document.getElementById("pg-ak").value.trim(),
+        sk: document.getElementById("pg-sk").value.trim(),
+        bucket: document.getElementById("pg-bucket").value.trim(),
+        key: document.getElementById("pg-key").value.trim(),
+        prefer: document.getElementById("pg-prefer").value,
+        mode: document.getElementById("pg-mode").value,
+        viewer: document.getElementById("pg-viewer").value.trim(),
+      };
+    }
+
+    async function callApi(method, path, bodyObj, needAuth = true) {
+      const inp = getInputs();
+      const headers = {};
+      if (bodyObj) headers["Content-Type"] = "application/json";
+      if (needAuth) {
+        if (!inp.ak || !inp.sk) {
+          document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请先填写 X-S3-Access-Key 和 X-S3-Secret-Key</span>';
+          return null;
+        }
+        headers["X-S3-Access-Key"] = inp.ak;
+        headers["X-S3-Secret-Key"] = inp.sk;
+      }
+      const t0 = performance.now();
+      document.getElementById("pg-meta").textContent = "请求中: " + method + " " + path + " ...";
+      try {
+        const res = await fetch(path, {
+          method,
+          headers,
+          body: bodyObj ? JSON.stringify(bodyObj) : undefined,
+        });
+        const ms = Math.round(performance.now() - t0);
+        const text = await res.text();
+        let data = null;
+        try { data = JSON.parse(text); } catch { data = text; }
+        const okCol = res.ok ? "var(--green)" : "var(--red)";
+        document.getElementById("pg-meta").innerHTML =
+          '<strong style="color:' + okCol + '">HTTP ' + res.status + '</strong> · ' + ms + ' ms · ' + method + ' ' + path;
+        document.getElementById("pg-resp").textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+        return { ok: res.ok, data };
+      } catch (err) {
+        document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请求异常: ' + err.message + '</span>';
+        return null;
+      }
+    }
+
+    async function runHealth() {
+      document.getElementById("pg-preview").style.display = "none";
+      await callApi("GET", "/api/health", null, false);
+    }
+
+    async function runPlay() {
+      const inp = getInputs();
+      const r = await callApi("POST", "/api/play", {
+        bucket: inp.bucket,
+        object_key: inp.key,
+        prefer: inp.prefer,
+        viewer_id: inp.viewer,
+      });
+      const box = document.getElementById("pg-preview");
+      const v = document.getElementById("pg-video");
+      const links = document.getElementById("pg-preview-links");
+      if (r && r.ok && r.data && (r.data.direct_url || r.data.hls_url || r.data.dash_url)) {
+        box.style.display = "block";
+        links.innerHTML = "";
+        if (r.data.direct_url) {
+          const b = document.createElement("button");
+          b.className = "btn primary";
+          b.textContent = "试播 direct_url (206)";
+          b.onclick = () => { v.src = r.data.direct_url; v.play().catch(() => {}); };
+          links.appendChild(b);
+        }
+        if (r.data.hls_url) {
+          const b = document.createElement("button");
+          b.className = "btn";
+          b.textContent = "试播 hls_url (Safari)";
+          b.onclick = () => { v.src = r.data.hls_url; v.play().catch(() => {}); };
+          links.appendChild(b);
+        }
+        if (r.data.dash_url) {
+          const a = document.createElement("a");
+          a.className = "btn";
+          a.href = r.data.dash_url;
+          a.target = "_blank";
+          a.textContent = "查看 manifest.mpd ↗";
+          links.appendChild(a);
+        }
+        if (r.data.thumb_url) {
+          const a = document.createElement("a");
+          a.className = "btn";
+          a.href = r.data.thumb_url;
+          a.target = "_blank";
+          a.textContent = "查看封面 ↗";
+          links.appendChild(a);
+        }
+        document.getElementById("pg-preview-title").textContent = "决策结果: mode = " + r.data.mode;
+        if (r.data.mode === "direct" && r.data.direct_url) {
+          v.src = r.data.direct_url;
+        } else if (r.data.hls_url && v.canPlayType("application/vnd.apple.mpegurl")) {
+          v.src = r.data.hls_url;
+        }
+      } else {
+        box.style.display = "none";
+      }
+    }
+
+    async function runTranscode(force) {
+      const inp = getInputs();
+      await callApi("POST", "/api/transcode", {
+        bucket: inp.bucket,
+        object_key: inp.key,
+        mode: inp.mode,
+        force,
+      });
+    }
+
+    async function runStatus() {
+      const inp = getInputs();
+      await callApi("POST", "/api/transcode/status", {
+        bucket: inp.bucket,
+        object_key: inp.key,
+      });
+    }
+
+    async function runDelete() {
+      const inp = getInputs();
+      if (!confirm("确认清理 " + inp.bucket + " 中 " + inp.key + " 对应的 .stream-media 派生缓存？")) return;
+      await callApi("DELETE", "/api/derived", {
+        bucket: inp.bucket,
+        object_key: inp.key,
+      });
+    }
+  </script>
+</body>
+</html>

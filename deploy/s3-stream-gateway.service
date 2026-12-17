@@ -1,0 +1,22 @@
+[Unit]
+Description=S3 Stream Gateway (Minimal Multi-Tenant Streaming API + Online Docs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dapp
+Group=dapp
+WorkingDirectory=/opt/s3-stream-gateway
+# If ffmpeg/ffprobe are installed in a custom bin directory, prepend it to PATH below
+Environment="PATH=/opt/s3-stream-gateway/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/opt/s3-stream-gateway/s3-stream-gateway
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+# Resource guard for 40C/126GB physical nodes co-located with SeaweedFS (adjust for smaller test nodes)
+CPUQuota=1600%
+MemoryMax=16G
+
+[Install]
+WantedBy=multi-user.target

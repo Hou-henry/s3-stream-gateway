@@ -1,0 +1,19 @@
+# Environment & local secrets
+.env
+.env.local
+.play_token_secret
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Go build artifacts
+bin/
+s3-stream-gateway
+*.exe
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.log

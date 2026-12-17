@@ -1,0 +1,16 @@
+services:
+  s3-stream-gateway:
+    build: .
+    container_name: s3-stream-gateway
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    env_file:
+      - .env
+    environment:
+      - LISTEN_ADDR=:8090
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+    cpus: 16
+    mem_limit: 16g
