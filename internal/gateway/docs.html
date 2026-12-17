@@ -145,8 +145,19 @@
     .resp-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; font-size: 12px; }
     .ep-path { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; }
     .warn-note { padding: 10px 12px; border-radius: 8px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.32); font-size: 12.5px; margin-top: 10px; }
-    details.adv { margin-top: 10px; }
-    details.adv summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 600; user-select: none; }
+    .shared-ctx { padding: 12px 14px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); margin-bottom: 14px; }
+    .shared-ctx-title { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .ep-tabs { display: flex; gap: 6px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 12px; }
+    .ep-tab { padding: 7px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: border-color .15s, background .15s; }
+    .ep-tab:hover { border-color: var(--primary); }
+    .ep-tab.active { background: rgba(56,189,248,0.14); border-color: var(--primary); color: var(--fg); box-shadow: inset 0 0 0 1px rgba(56,189,248,0.25); }
+    .ep-pane { display: none; padding: 14px 16px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); }
+    .ep-pane.active { display: block; }
+    .ep-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .ep-pane-desc { font-size: 12.5px; color: var(--muted); margin: 2px 0 0; }
+    .ep-pane-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .check-inline { display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); font-size: 12.5px; font-weight: 600; cursor: pointer; user-select: none; height: 37px; }
+    .check-inline input { accent-color: var(--primary); cursor: pointer; }
   </style>
 </head>
 <body>
@@ -215,108 +226,233 @@
           填入测试账号的 S3 凭证与目标对象（仅驻留当前页面内存，刷新即清空），支持实时触发 H.264 / H.265 / Remux 转码、自动轮询进度、原地 Shaka DASH / HLS 试播、实时切换清晰度与编码、断点保存与续播、以及按编码精准清理。
         </p>
 
-        <div class="grid2">
-          <div class="field">
-            <label>X-S3-Access-Key</label>
-            <input class="input mono" id="pg-ak" placeholder="例如 AKIA..." autocomplete="off" />
+        <div class="shared-ctx">
+          <div class="shared-ctx-title">
+            <span>公共请求头与目标对象（以下 4 项为各管理接口共用；仅驻留内存，刷新清空）</span>
+            <span class="mono" style="font-size:11px;">Header: X-S3-Access-Key / X-S3-Secret-Key</span>
           </div>
-          <div class="field">
-            <label>X-S3-Secret-Key</label>
-            <div class="input-wrap">
-              <input class="input mono" id="pg-sk" type="password" placeholder="对应 S3 Secret Key" autocomplete="off" />
-              <button class="input-eye" type="button" onclick="toggleSecretVisibility(this)">显示</button>
+          <div class="grid2">
+            <div class="field">
+              <label>X-S3-Access-Key</label>
+              <input class="input mono" id="pg-ak" placeholder="例如 AKIA..." autocomplete="off" />
             </div>
-          </div>
-          <div class="field">
-            <label>bucket（业务方自有 Bucket）</label>
-            <input class="input mono" id="pg-bucket" value="stream-media-source" />
-          </div>
-          <div class="field">
-            <label>object_key（桶内视频对象路径）</label>
-            <input class="input mono" id="pg-key" placeholder="例如 media/video.mp4 或 demo.mkv" />
-          </div>
-        </div>
-
-        <div class="grid4" style="margin-top:10px;">
-          <div class="field">
-            <label>transcode.mode（转码编码）</label>
-            <select id="pg-mode" onchange="syncResControls()">
-              <option value="h264">h264（通用 H.264）</option>
-              <option value="h265">h265（HEVC · 省约 35%）</option>
-              <option value="remux">remux（无损封装 · 仅原画）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>play.codec / status.mode</label>
-            <select id="pg-codec">
-              <option value="">自动（有转码优先，否则直通）</option>
-              <option value="h264">h264</option>
-              <option value="h265">h265</option>
-              <option value="remux">remux</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>delete.mode（清理范围）</label>
-            <select id="pg-del-mode">
-              <option value="all">all（全清产物+索引）</option>
-              <option value="h264">h264（仅清 H.264）</option>
-              <option value="h265">h265（仅清 H.265）</option>
-              <option value="remux">remux（仅清 Remux）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>viewer_id（断点用户 ID）</label>
-            <input class="input mono" id="pg-viewer" value="demo-user" />
-          </div>
-        </div>
-
-        <div class="field" style="margin-top:12px;">
-          <label>
-            <span>transcode.resolutions（自由勾选 1~4 档，不勾选则由后端按源片高度智能决定默认阶梯）</span>
-          </label>
-          <div class="res-row">
-            <div class="res-group" id="pg-res-group">
-              <label class="res-chip"><input type="checkbox" value="original" onchange="rememberResSelection()" /> 原画 (original)</label>
-              <label class="res-chip"><input type="checkbox" value="1080p" checked onchange="rememberResSelection()" /> 1080p</label>
-              <label class="res-chip"><input type="checkbox" value="720p" checked onchange="rememberResSelection()" /> 720p</label>
-              <label class="res-chip"><input type="checkbox" value="360p" onchange="rememberResSelection()" /> 360p</label>
+            <div class="field">
+              <label>X-S3-Secret-Key</label>
+              <div class="input-wrap">
+                <input class="input mono" id="pg-sk" type="password" placeholder="对应 S3 Secret Key" autocomplete="off" />
+                <button class="input-eye" type="button" onclick="toggleSecretVisibility(this)">显示</button>
+              </div>
             </div>
-            <div class="preset-group" id="pg-res-presets">
-              <button type="button" class="preset-link" onclick="applyResPreset(['original','1080p','720p','360p'])">全选 4 档</button>
-              <button type="button" class="preset-link" onclick="applyResPreset(['1080p','720p'])">1080p+720p</button>
-              <button type="button" class="preset-link" onclick="applyResPreset(['original','360p'])">原画+360p</button>
-              <button type="button" class="preset-link" onclick="applyResPreset(['original'])">仅原画</button>
-              <button type="button" class="preset-link" onclick="applyResPreset([])">清空(默认阶梯)</button>
+            <div class="field">
+              <label>bucket（业务方自有 Bucket）</label>
+              <input class="input mono" id="pg-bucket" value="stream-media-source" />
+            </div>
+            <div class="field">
+              <label>object_key（桶内视频对象路径）</label>
+              <input class="input mono" id="pg-key" placeholder="例如 media/video.mp4 或 demo.mkv" />
             </div>
           </div>
         </div>
 
-        <details class="adv">
-          <summary>高级选项（ttl_sec 令牌有效期 / 已删源对象按 etag 清理 / 手动进度位置）</summary>
-          <div class="grid3" style="margin-top:8px;">
-            <div class="field">
-              <label>play.ttl_sec（令牌有效期 60~86400s）</label>
-              <input class="input mono" id="pg-ttl" type="number" min="60" max="86400" value="7200" />
-            </div>
-            <div class="field">
-              <label>delete.etag（可选，源已删除时直接按 ETag 清理）</label>
-              <input class="input mono" id="pg-etag" placeholder="留空自动按 bucket+object_key 解析" />
-            </div>
-            <div class="field">
-              <label>progress.position（留空则读取下方播放器当前秒数）</label>
-              <input class="input mono" id="pg-pos" type="number" min="0" step="0.1" placeholder="例如 42.5" />
+        <!-- Per-endpoint isolated configuration tabs -->
+        <div class="ep-tabs" role="tablist">
+          <button type="button" class="ep-tab active" data-ep="play" onclick="switchEndpointTab('play')">
+            <span class="m-badge m-POST">POST</span> /api/play
+          </button>
+          <button type="button" class="ep-tab" data-ep="transcode" onclick="switchEndpointTab('transcode')">
+            <span class="m-badge m-POST">POST</span> /api/transcode
+          </button>
+          <button type="button" class="ep-tab" data-ep="status" onclick="switchEndpointTab('status')">
+            <span class="m-badge m-POST">POST</span> /api/transcode/status
+          </button>
+          <button type="button" class="ep-tab" data-ep="derived" onclick="switchEndpointTab('derived')">
+            <span class="m-badge m-DELETE">DEL</span> /api/derived
+          </button>
+          <button type="button" class="ep-tab" data-ep="progress" onclick="switchEndpointTab('progress')">
+            <span class="m-badge m-POST">POST</span> /api/progress
+          </button>
+          <button type="button" class="ep-tab" data-ep="health" onclick="switchEndpointTab('health')">
+            <span class="m-badge m-GET">GET</span> /api/health
+          </button>
+        </div>
+
+        <!-- Tab 1: POST /api/play -->
+        <div class="ep-pane active" id="pane-play">
+          <div class="ep-pane-head">
+            <div>
+              <strong class="mono">POST /api/play</strong>
+              <div class="ep-pane-desc">获取播放地址并原地试播。指定 <code>codec</code> 精准返回该编码流；省略时已转码优先，否则原画直通。</div>
             </div>
           </div>
-        </details>
+          <div class="grid3">
+            <div class="field">
+              <label>codec（目标编码，可选）</label>
+              <select id="ep-play-codec">
+                <option value="">不指定（自动：已转码优先，否则直通）</option>
+                <option value="h264">h264（通用 H.264）</option>
+                <option value="h265">h265（HEVC）</option>
+                <option value="remux">remux（无损封装）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>viewer_id（断点用户 ID，可选）</label>
+              <input class="input mono" id="ep-play-viewer" value="demo-user" />
+            </div>
+            <div class="field">
+              <label>ttl_sec（令牌有效期 60~86400s）</label>
+              <input class="input mono" id="ep-play-ttl" type="number" min="60" max="86400" value="7200" />
+            </div>
+          </div>
+          <div class="ep-pane-foot">
+            <span class="muted mono" style="font-size:11.5px;">入参仅发送：{ bucket, object_key, codec?, viewer_id?, ttl_sec? }</span>
+            <button type="button" class="btn primary" onclick="runPlay()">▶ 发送 POST /api/play</button>
+          </div>
+        </div>
 
-        <div class="try-bar">
-          <button class="btn primary" onclick="runPlay()">▶ POST /api/play</button>
-          <button class="btn green" onclick="runTranscode(false)">⚡ POST /api/transcode</button>
-          <button class="btn" onclick="runTranscode(true)">↻ 强制重跑 (force)</button>
-          <button class="btn" onclick="runStatus()">🔍 POST /api/transcode/status</button>
-          <button class="btn violet" onclick="runSaveProgress()">💾 POST /api/progress</button>
-          <button class="btn" onclick="runHealth()">♥ GET /api/health</button>
-          <button class="btn danger" onclick="runDelete()">🗑 DELETE /api/derived</button>
+        <!-- Tab 2: POST /api/transcode -->
+        <div class="ep-pane" id="pane-transcode">
+          <div class="ep-pane-head">
+            <div>
+              <strong class="mono">POST /api/transcode</strong>
+              <div class="ep-pane-desc">异步转码为 CMAF（DASH + HLS）回写业务方自有桶；收到 <code>202</code> 后自动每 2 秒轮询进度。</div>
+            </div>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label>mode（目标编码）</label>
+              <select id="ep-tc-mode" onchange="syncResControls()">
+                <option value="h264">h264（通用 H.264）</option>
+                <option value="h265">h265（HEVC · 省约 35% 码率）</option>
+                <option value="remux">remux（无损封装 · 仅原画）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>force（强制重跑选项）</label>
+              <label class="check-inline">
+                <input type="checkbox" id="ep-tc-force" />
+                <span>force: true（即使同编码同分辨率已就绪也强制重编覆盖）</span>
+              </label>
+            </div>
+          </div>
+          <div class="field" style="margin-top:12px;">
+            <label>resolutions（勾选 1~4 种分辨率；不勾选则按源片高度自动生成默认阶梯）</label>
+            <div class="res-row">
+              <div class="res-group" id="ep-tc-res-group">
+                <label class="res-chip"><input type="checkbox" value="original" onchange="rememberResSelection()" /> 原画 (original)</label>
+                <label class="res-chip"><input type="checkbox" value="1080p" checked onchange="rememberResSelection()" /> 1080p</label>
+                <label class="res-chip"><input type="checkbox" value="720p" checked onchange="rememberResSelection()" /> 720p</label>
+                <label class="res-chip"><input type="checkbox" value="360p" onchange="rememberResSelection()" /> 360p</label>
+              </div>
+              <div class="preset-group" id="ep-tc-res-presets">
+                <button type="button" class="preset-link" onclick="applyResPreset(['original','1080p','720p','360p'])">全选 4 档</button>
+                <button type="button" class="preset-link" onclick="applyResPreset(['1080p','720p'])">1080p+720p</button>
+                <button type="button" class="preset-link" onclick="applyResPreset(['original','360p'])">原画+360p</button>
+                <button type="button" class="preset-link" onclick="applyResPreset(['original'])">仅原画</button>
+                <button type="button" class="preset-link" onclick="applyResPreset([])">清空(默认阶梯)</button>
+              </div>
+            </div>
+          </div>
+          <div class="ep-pane-foot">
+            <span class="muted mono" style="font-size:11.5px;">入参仅发送：{ bucket, object_key, mode, resolutions?, force }</span>
+            <button type="button" class="btn green" onclick="runTranscode()">⚡ 发送 POST /api/transcode</button>
+          </div>
+        </div>
+
+        <!-- Tab 3: POST /api/transcode/status -->
+        <div class="ep-pane" id="pane-status">
+          <div class="ep-pane-head">
+            <div>
+              <strong class="mono">POST /api/transcode/status</strong>
+              <div class="ep-pane-desc">查询当前视频的转码进度，响应始终附带全量 <code>streams</code> 状态映射。</div>
+            </div>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label>mode（可选，顶层字段按指定编码筛选）</label>
+              <select id="ep-st-mode">
+                <option value="">不筛选（顶层返回聚合状态）</option>
+                <option value="h264">h264</option>
+                <option value="h265">h265</option>
+                <option value="remux">remux</option>
+              </select>
+            </div>
+          </div>
+          <div class="ep-pane-foot">
+            <span class="muted mono" style="font-size:11.5px;">入参仅发送：{ bucket, object_key, mode? }</span>
+            <button type="button" class="btn primary" onclick="runStatus()">🔍 发送 POST /api/transcode/status</button>
+          </div>
+        </div>
+
+        <!-- Tab 4: DELETE /api/derived -->
+        <div class="ep-pane" id="pane-derived">
+          <div class="ep-pane-head">
+            <div>
+              <strong class="mono">DELETE /api/derived</strong>
+              <div class="ep-pane-desc">清理业务方桶内 <code>.stream-media/{etag}/</code> 派生产物释放容量；支持全清或按单一编码清理。</div>
+            </div>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label>mode（清理范围）</label>
+              <select id="ep-del-mode">
+                <option value="all">all（全清所有编码目录 + 本地索引）</option>
+                <option value="h264">h264（仅清理 cmaf/）</option>
+                <option value="h265">h265（仅清理 cmaf_h265/）</option>
+                <option value="remux">remux（仅清理 cmaf_remux/）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>etag（可选，源对象已删且无索引时直接指定）</label>
+              <input class="input mono" id="ep-del-etag" placeholder="留空自动按 bucket + object_key 解析" />
+            </div>
+          </div>
+          <div class="ep-pane-foot">
+            <span class="muted mono" style="font-size:11.5px;">入参仅发送：{ bucket, object_key?, etag?, mode }</span>
+            <button type="button" class="btn danger" onclick="runDelete()">🗑 发送 DELETE /api/derived</button>
+          </div>
+        </div>
+
+        <!-- Tab 5: POST /api/progress -->
+        <div class="ep-pane" id="pane-progress">
+          <div class="ep-pane-head">
+            <div>
+              <strong class="mono">POST /api/progress</strong>
+              <div class="ep-pane-desc">保存终端用户观看断点；需先对该视频调用过一次 <code>POST /api/play</code> 建立索引。</div>
+            </div>
+            <button type="button" class="btn sm" onclick="fillProgressFromPlayer()">从试播器填入当前秒数</button>
+          </div>
+          <div class="grid3">
+            <div class="field">
+              <label>viewer_id（终端用户 ID）</label>
+              <input class="input mono" id="ep-prog-viewer" value="demo-user" />
+            </div>
+            <div class="field">
+              <label>position（已播放秒数，留空读试播器）</label>
+              <input class="input mono" id="ep-prog-pos" type="number" min="0" step="0.1" placeholder="例如 42.5" />
+            </div>
+            <div class="field">
+              <label>duration（总时长秒数，留空自动获取）</label>
+              <input class="input mono" id="ep-prog-dur" type="number" min="0" step="0.1" placeholder="可选" />
+            </div>
+          </div>
+          <div class="ep-pane-foot">
+            <span class="muted mono" style="font-size:11.5px;">入参仅发送：{ bucket, object_key, viewer_id, position, duration }</span>
+            <button type="button" class="btn violet" onclick="runSaveProgress()">💾 发送 POST /api/progress</button>
+          </div>
+        </div>
+
+        <!-- Tab 6: GET /api/health -->
+        <div class="ep-pane" id="pane-health">
+          <div class="ep-pane-head">
+            <div>
+              <strong class="mono">GET /api/health</strong>
+              <div class="ep-pane-desc">公共健康检查接口，无需携带 AK/SK 请求头，也无需填写 bucket / object_key。</div>
+            </div>
+          </div>
+          <div class="ep-pane-foot" style="margin-top:4px;">
+            <span class="muted mono" style="font-size:11.5px;">无请求体 · 无需鉴权</span>
+            <button type="button" class="btn primary" onclick="runHealth()">♥ 发送 GET /api/health</button>
+          </div>
         </div>
 
         <div class="poll-banner" id="pg-poll-banner">
@@ -367,7 +503,7 @@
             </div>
             <div class="bar-group">
               <button class="btn sm" id="btn-resume-pos" style="display:none;" onclick="seekToSavedProgress()">⏩ 从断点续播</button>
-              <button class="btn sm violet" onclick="runSaveProgress()">💾 保存当前断点</button>
+              <button class="btn sm violet" onclick="saveCurrentVideoProgress()">💾 保存当前断点</button>
             </div>
           </div>
         </div>
@@ -536,27 +672,32 @@
       btn.textContent = isPwd ? "隐藏" : "显示";
     }
 
+    function switchEndpointTab(ep) {
+      document.querySelectorAll(".ep-tab").forEach((t) => t.classList.toggle("active", t.dataset.ep === ep));
+      document.querySelectorAll(".ep-pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + ep));
+    }
+
     function rememberResSelection() {
-      const mode = document.getElementById("pg-mode").value;
+      const mode = document.getElementById("ep-tc-mode").value;
       if (mode !== "remux") {
-        STATE.rememberedRes = Array.from(document.querySelectorAll("#pg-res-group input:checked")).map((cb) => cb.value);
+        STATE.rememberedRes = Array.from(document.querySelectorAll("#ep-tc-res-group input:checked")).map((cb) => cb.value);
       }
     }
 
     function applyResPreset(list) {
-      if (document.getElementById("pg-mode").value === "remux") return;
+      if (document.getElementById("ep-tc-mode").value === "remux") return;
       const set = new Set(list);
-      document.querySelectorAll("#pg-res-group input").forEach((cb) => { cb.checked = set.has(cb.value); });
+      document.querySelectorAll("#ep-tc-res-group input").forEach((cb) => { cb.checked = set.has(cb.value); });
       STATE.rememberedRes = [...list];
     }
 
     function syncResControls() {
-      const mode = document.getElementById("pg-mode").value;
+      const mode = document.getElementById("ep-tc-mode").value;
       const isRemux = mode === "remux";
-      const presetBtns = document.querySelectorAll("#pg-res-presets button");
+      const presetBtns = document.querySelectorAll("#ep-tc-res-presets button");
       presetBtns.forEach((b) => { b.disabled = isRemux; });
       const remSet = new Set(STATE.rememberedRes);
-      document.querySelectorAll("#pg-res-group .res-chip").forEach((chip) => {
+      document.querySelectorAll("#ep-tc-res-group .res-chip").forEach((chip) => {
         const cb = chip.querySelector("input");
         if (isRemux) {
           cb.checked = cb.value === "original";
@@ -695,37 +836,26 @@ resp, err := http.DefaultClient.Do(req)`
       btn.textContent = open ? "隐藏请求体" : "查看请求体";
     }
 
-    function getInputs() {
-      const res = Array.from(document.querySelectorAll("#pg-res-group input:checked")).map((cb) => cb.value);
-      const ttlRaw = parseInt(document.getElementById("pg-ttl").value, 10);
-      const posRaw = document.getElementById("pg-pos").value.trim();
+    function getCommonInputs() {
       return {
         ak: document.getElementById("pg-ak").value.trim(),
         sk: document.getElementById("pg-sk").value.trim(),
         bucket: document.getElementById("pg-bucket").value.trim(),
         key: document.getElementById("pg-key").value.trim(),
-        codec: document.getElementById("pg-codec").value,
-        mode: document.getElementById("pg-mode").value,
-        delMode: document.getElementById("pg-del-mode").value,
-        etag: document.getElementById("pg-etag").value.trim(),
-        resolutions: res,
-        viewer: document.getElementById("pg-viewer").value.trim(),
-        ttlSec: Number.isFinite(ttlRaw) ? ttlRaw : 7200,
-        manualPos: posRaw === "" ? null : parseFloat(posRaw),
       };
     }
 
     async function callApi(method, path, bodyObj, needAuth = true, silent = false) {
-      const inp = getInputs();
+      const common = getCommonInputs();
       const headers = {};
       if (bodyObj) headers["Content-Type"] = "application/json";
       if (needAuth) {
-        if (!inp.ak || !inp.sk) {
-          document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请先填写 X-S3-Access-Key 和 X-S3-Secret-Key</span>';
+        if (!common.ak || !common.sk) {
+          document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请先填写公共区的 X-S3-Access-Key 和 X-S3-Secret-Key</span>';
           return null;
         }
-        headers["X-S3-Access-Key"] = inp.ak;
-        headers["X-S3-Secret-Key"] = inp.sk;
+        headers["X-S3-Access-Key"] = common.ak;
+        headers["X-S3-Secret-Key"] = common.sk;
       }
       if (!silent) {
         STATE.lastReqText = method + " " + path + (bodyObj ? "\n" + JSON.stringify(bodyObj, null, 2) : "");
@@ -774,12 +904,12 @@ resp, err := http.DefaultClient.Do(req)`
         "正在自动轮询" + (targetMode ? " [" + targetMode.toUpperCase() + "]" : "") + " 转码进度（每 2 秒）...";
 
       const tick = async () => {
-        const inp = getInputs();
-        if (!inp.ak || !inp.sk || !inp.bucket || !inp.key) {
+        const common = getCommonInputs();
+        if (!common.ak || !common.sk || !common.bucket || !common.key) {
           stopPolling();
           return;
         }
-        const body = { bucket: inp.bucket, object_key: inp.key };
+        const body = { bucket: common.bucket, object_key: common.key };
         if (STATE.pollTargetMode) body.mode = STATE.pollTargetMode;
         const r = await callApi("POST", "/api/transcode/status", body, true, true);
         if (!r || !r.ok || !r.data) {
@@ -1299,7 +1429,7 @@ resp, err := http.DefaultClient.Do(req)`
       STATE.lastTarget = target;
     }
 
-    // ---- Endpoint Handlers ----
+    // ---- Endpoint Handlers (each reads strictly from its own tab) ----
     async function runHealth() {
       stopPolling();
       await callApi("GET", "/api/health", null, false);
@@ -1307,16 +1437,18 @@ resp, err := http.DefaultClient.Do(req)`
     }
 
     async function runPlay(autoSelectOnly = false, overrideCodec = "") {
-      const inp = getInputs();
-      syncTargetReset(inp.bucket, inp.key);
+      const common = getCommonInputs();
+      syncTargetReset(common.bucket, common.key);
+      const viewer = document.getElementById("ep-play-viewer").value.trim();
+      const ttlRaw = parseInt(document.getElementById("ep-play-ttl").value, 10);
+      const wantCodec = overrideCodec || document.getElementById("ep-play-codec").value;
       const body = {
-        bucket: inp.bucket,
-        object_key: inp.key,
-        viewer_id: inp.viewer,
+        bucket: common.bucket,
+        object_key: common.key,
       };
-      const wantCodec = overrideCodec || inp.codec;
       if (wantCodec) body.codec = wantCodec;
-      if (inp.ttlSec >= 60 && inp.ttlSec <= 86400) body.ttl_sec = inp.ttlSec;
+      if (viewer) body.viewer_id = viewer;
+      if (Number.isFinite(ttlRaw) && ttlRaw >= 60 && ttlRaw <= 86400) body.ttl_sec = ttlRaw;
 
       const r = await callApi("POST", "/api/play", body);
       const box = document.getElementById("pg-preview");
@@ -1327,14 +1459,12 @@ resp, err := http.DefaultClient.Do(req)`
       STATE.lastPlay = r.data;
       STATE.lastMedia = r.data.media || null;
       STATE.savedProgress = r.data.progress || null;
-      // Merge media.streams (includes running/queued/failed) + ready signed streams (includes dash_url/hls_url)
       STATE.streams = {};
       if (r.data.media && r.data.media.streams) mergeStreams(r.data.media.streams);
       if (r.data.streams) mergeStreams(r.data.streams);
       renderDashboard();
       updateResumeButton();
 
-      // If any stream is currently running/queued, resume auto-polling smoothly
       const runningMode = Object.keys(STATE.streams).find((k) => STATE.streams[k].status === "running" || STATE.streams[k].status === "queued");
       if (runningMode && !STATE.pollTimer) {
         startPolling(wantCodec || runningMode);
@@ -1350,13 +1480,11 @@ resp, err := http.DefaultClient.Do(req)`
       document.getElementById("pg-preview-title").textContent =
         "决策结果: mode = " + r.data.mode + (r.data.active_codec ? " (" + r.data.active_codec.toUpperCase() + ")" : (wantCodec ? " (请求 " + wantCodec.toUpperCase() + ")" : ""));
 
-      // Decide what to load in the player
       if (r.data.mode === "cmaf" && r.data.active_codec && r.data.streams && r.data.streams[r.data.active_codec]) {
         await loadCmafStream(r.data, r.data.active_codec, "auto");
       } else if (r.data.mode === "direct" && r.data.direct_url) {
         await loadDirectStream(r.data);
       } else {
-        // Explicit codec not ready yet (needs_transcode / transcoding): keep switcher available and explain clearly
         await destroyShaka();
         STATE.activeSource = null;
         document.getElementById("pg-active-badge").textContent = wantCodec
@@ -1366,39 +1494,45 @@ resp, err := http.DefaultClient.Do(req)`
         renderQualitySwitcher(null);
         const hint = r.data.mode === "transcoding"
           ? `您指定的 ${wantCodec ? wantCodec.toUpperCase() : "目标编码"} 正在转码中，完成后将自动加载试播；也可先点击上方按钮预览原画或其它已就绪编码。`
-          : `您指定的 ${wantCodec ? wantCodec.toUpperCase() : "目标编码"} 尚未转码（mode = needs_transcode），请点击上方对应卡片的【⚡ 转码】；也可点击上方视频流按钮临时预览原画或其它已就绪编码。`;
+          : `您指定的 ${wantCodec ? wantCodec.toUpperCase() : "目标编码"} 尚未转码（mode = needs_transcode），请切换到 POST /api/transcode 或点击上方对应卡片的【⚡ 转码】；也可先点击视频流按钮预览原画或其它已就绪编码。`;
         showPlayerAlert(hint, false);
         updateTelemetry();
       }
     }
 
     async function playSpecificCodec(codec) {
+      switchEndpointTab("play");
+      document.getElementById("ep-play-codec").value = codec;
       if (STATE.lastPlay && STATE.lastPlay.streams && STATE.lastPlay.streams[codec] && STATE.lastPlay.streams[codec].dash_url) {
         document.getElementById("pg-preview").classList.add("show");
         await loadCmafStream(STATE.lastPlay, codec, "auto");
       } else {
-        document.getElementById("pg-codec").value = codec;
         await runPlay(false, codec);
       }
     }
 
     async function quickTranscodeMode(mode) {
-      document.getElementById("pg-mode").value = mode;
+      switchEndpointTab("transcode");
+      document.getElementById("ep-tc-mode").value = mode;
       syncResControls();
       const force = STATE.streams[mode]?.status === "ready";
+      document.getElementById("ep-tc-force").checked = force;
       await runTranscode(force);
     }
 
-    async function runTranscode(force) {
-      const inp = getInputs();
-      syncTargetReset(inp.bucket, inp.key);
-      const body = { bucket: inp.bucket, object_key: inp.key, mode: inp.mode, force };
-      if (inp.mode !== "remux" && inp.resolutions.length > 0) {
-        body.resolutions = inp.resolutions;
+    async function runTranscode(overrideForce) {
+      const common = getCommonInputs();
+      syncTargetReset(common.bucket, common.key);
+      const mode = document.getElementById("ep-tc-mode").value;
+      const force = typeof overrideForce === "boolean" ? overrideForce : document.getElementById("ep-tc-force").checked;
+      const resolutions = Array.from(document.querySelectorAll("#ep-tc-res-group input:checked")).map((cb) => cb.value);
+      const body = { bucket: common.bucket, object_key: common.key, mode, force };
+      if (mode !== "remux" && resolutions.length > 0) {
+        body.resolutions = resolutions;
       }
       const r = await callApi("POST", "/api/transcode", body);
       if (r && r.ok && r.data) {
-        const m = r.data.mode || inp.mode;
+        const m = r.data.mode || mode;
         STATE.streams[m] = Object.assign({}, STATE.streams[m] || {}, {
           mode: m,
           status: r.data.status || "queued",
@@ -1418,32 +1552,52 @@ resp, err := http.DefaultClient.Do(req)`
     }
 
     async function runStatus() {
-      const inp = getInputs();
-      syncTargetReset(inp.bucket, inp.key);
-      const body = { bucket: inp.bucket, object_key: inp.key };
-      if (inp.codec) body.mode = inp.codec;
+      const common = getCommonInputs();
+      syncTargetReset(common.bucket, common.key);
+      const mode = document.getElementById("ep-st-mode").value;
+      const body = { bucket: common.bucket, object_key: common.key };
+      if (mode) body.mode = mode;
       const r = await callApi("POST", "/api/transcode/status", body);
       if (r && r.ok && r.data) {
         mergeStreams(r.data.streams || {});
         renderDashboard();
         const activeMode = Object.keys(STATE.streams).find((k) => STATE.streams[k].status === "queued" || STATE.streams[k].status === "running");
         if (activeMode && !STATE.pollTimer) {
-          startPolling(inp.codec || activeMode);
+          startPolling(mode || activeMode);
         }
       }
     }
 
-    async function runSaveProgress() {
-      const inp = getInputs();
+    function fillProgressFromPlayer() {
       const v = document.getElementById("pg-video");
-      const pos = inp.manualPos !== null && Number.isFinite(inp.manualPos)
-        ? inp.manualPos
-        : Number((v.currentTime || 0).toFixed(2));
+      document.getElementById("ep-prog-pos").value = Number((v.currentTime || 0).toFixed(2));
       const dur = Number(((Number.isFinite(v.duration) && v.duration > 0 ? v.duration : STATE.lastMedia?.duration) || 0).toFixed(2));
+      if (dur > 0) document.getElementById("ep-prog-dur").value = dur;
+    }
+
+    async function saveCurrentVideoProgress() {
+      const playViewer = document.getElementById("ep-play-viewer").value.trim();
+      if (playViewer) document.getElementById("ep-prog-viewer").value = playViewer;
+      fillProgressFromPlayer();
+      await runSaveProgress();
+    }
+
+    async function runSaveProgress() {
+      const common = getCommonInputs();
+      const v = document.getElementById("pg-video");
+      const viewer = document.getElementById("ep-prog-viewer").value.trim() || "default";
+      const posRaw = document.getElementById("ep-prog-pos").value.trim();
+      const durRaw = document.getElementById("ep-prog-dur").value.trim();
+      const pos = posRaw !== "" && Number.isFinite(parseFloat(posRaw))
+        ? parseFloat(posRaw)
+        : Number((v.currentTime || 0).toFixed(2));
+      const dur = durRaw !== "" && Number.isFinite(parseFloat(durRaw))
+        ? parseFloat(durRaw)
+        : Number(((Number.isFinite(v.duration) && v.duration > 0 ? v.duration : STATE.lastMedia?.duration) || 0).toFixed(2));
       const body = {
-        bucket: inp.bucket,
-        object_key: inp.key,
-        viewer_id: inp.viewer || "default",
+        bucket: common.bucket,
+        object_key: common.key,
+        viewer_id: viewer,
         position: pos,
         duration: dur,
       };
@@ -1456,19 +1610,21 @@ resp, err := http.DefaultClient.Do(req)`
     }
 
     async function deleteSpecificCodec(codec) {
-      document.getElementById("pg-del-mode").value = codec;
+      switchEndpointTab("derived");
+      document.getElementById("ep-del-mode").value = codec;
       await runDelete();
     }
 
     async function runDelete() {
-      const inp = getInputs();
-      const scope = inp.delMode || "all";
+      const common = getCommonInputs();
+      const scope = document.getElementById("ep-del-mode").value || "all";
+      const etag = document.getElementById("ep-del-etag").value.trim();
       const label = scope === "all" ? "全部编码产物与索引" : ("仅 " + scope.toUpperCase() + " 编码产物");
-      if (!confirm(`确认清理 ${inp.bucket}/${inp.key || inp.etag} 的派生缓存（${label}）？`)) return;
+      if (!confirm(`确认清理 ${common.bucket}/${common.key || etag} 的派生缓存（${label}）？`)) return;
       stopPolling();
-      const body = { bucket: inp.bucket, mode: scope };
-      if (inp.key) body.object_key = inp.key;
-      if (inp.etag) body.etag = inp.etag;
+      const body = { bucket: common.bucket, mode: scope };
+      if (common.key) body.object_key = common.key;
+      if (etag) body.etag = etag;
       const r = await callApi("DELETE", "/api/derived", body);
       if (r && r.ok) {
         if (scope === "all") {
