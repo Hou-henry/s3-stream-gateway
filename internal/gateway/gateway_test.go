@@ -219,3 +219,35 @@ func TestDocsAndShakaAssets(t *testing.T) {
 		t.Fatalf("unexpected Content-Type for shaka js: %q", ct)
 	}
 }
+
+func TestDecidePlayMode(t *testing.T) {
+	rec := &MediaRecord{
+		CanDirectPlay: true,
+		Streams: map[string]StreamState{
+			"h264": {Mode: "h264", Status: "ready"},
+			"h265": {Mode: "h265", Status: "running"},
+		},
+	}
+	ready := map[string]bool{"h264": true}
+
+	// Explicit h264 -> ready cmaf
+	if m, c := decidePlayMode(rec, "h264", ready); m != "cmaf" || c != "h264" {
+		t.Fatalf("explicit h264: got (%s,%s) want (cmaf,h264)", m, c)
+	}
+	// Explicit h265 while running -> transcoding (must not silently fall back to h264/direct)
+	if m, c := decidePlayMode(rec, "h265", ready); m != "transcoding" || c != "" {
+		t.Fatalf("explicit running h265: got (%s,%s) want (transcoding,'')", m, c)
+	}
+	// Explicit remux when not transcoded -> needs_transcode
+	if m, c := decidePlayMode(rec, "remux", ready); m != "needs_transcode" || c != "" {
+		t.Fatalf("explicit missing remux: got (%s,%s) want (needs_transcode,'')", m, c)
+	}
+	// Omitted codec with ready h264 -> cmaf h264
+	if m, c := decidePlayMode(rec, "", ready); m != "cmaf" || c != "h264" {
+		t.Fatalf("auto with ready h264: got (%s,%s) want (cmaf,h264)", m, c)
+	}
+	// Omitted codec with no ready streams & playable MP4 -> direct
+	if m, c := decidePlayMode(&MediaRecord{CanDirectPlay: true}, "", map[string]bool{}); m != "direct" || c != "" {
+		t.Fatalf("auto no streams playable: got (%s,%s) want (direct,'')", m, c)
+	}
+}

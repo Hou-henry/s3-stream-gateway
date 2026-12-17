@@ -36,8 +36,7 @@ func (s *Server) handleOpenAPIJSON(w http.ResponseWriter, r *http.Request) {
 					"properties": map[string]any{
 						"bucket":     map[string]any{"type": "string", "example": "stream-media-source"},
 						"object_key": map[string]any{"type": "string", "example": "demo.mp4"},
-						"prefer":     map[string]any{"type": "string", "enum": []string{"auto", "direct", "cmaf"}, "default": "auto"},
-						"codec":      map[string]any{"type": "string", "enum": []string{"", "h264", "h265", "remux"}, "description": "可选：指定优先返回的已转码流编码（h264 / h265 / remux）"},
+						"codec":      map[string]any{"type": "string", "enum": []string{"", "h264", "h265", "remux"}, "description": "指定播放编码（h264 / h265 / remux）；指定后精准匹配该编码（未转码返回 needs_transcode），省略则优先返回已就绪转码流，无转码且源片可播时走 direct 原画直通"},
 						"viewer_id":  map[string]any{"type": "string", "example": "user_1001"},
 						"ttl_sec":    map[string]any{"type": "integer", "minimum": 60, "maximum": 86400, "default": 7200},
 					},

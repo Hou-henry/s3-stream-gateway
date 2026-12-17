@@ -68,7 +68,7 @@ flowchart LR
 | `GET /docs` | 在线交互式接口文档（支持页面直接调试） | HTML（零外部 CDN，内网直开） |
 | `GET /openapi.json` | OpenAPI 3.0.3 标准规范（可导入 Postman/Apifox） | JSON |
 | `GET /api/health` | 服务健康检查、活跃 S3 节点、`h264/h265` 编码器与支持分辨率列表 | `{ status, s3_endpoint, encoders, supported_modes, supported_resolutions }` |
-| `POST /api/play` | 首次懒探测 + 智能播放决策（支持指定 `codec` 返回对应编码流） | 入：`{ bucket, object_key, prefer?, codec?, viewer_id?, ttl_sec? }`<br>出：`{ mode, active_codec, direct_url, dash_url, hls_url, streams, thumb_url, subtitles, media, progress }` |
+| `POST /api/play` | 首次懒探测 + 播放地址签发（业务方直接指定 `codec: h264\|h265\|remux`，省略则优先已转码流、否则原画直通） | 入：`{ bucket, object_key, codec?, viewer_id?, ttl_sec? }`<br>出：`{ mode, active_codec, direct_url, dash_url, hls_url, streams, thumb_url, subtitles, media, progress }` |
 | `POST /api/transcode` | 触发异步 CMAF 转码（`remux` / `h264` / `h265` + 自由勾选分辨率） | 入：`{ bucket, object_key, mode?, resolutions?: ["original","1080p","720p","360p"], force? }`<br>出：`202` + `{ id, etag, mode, status, resolved_resolutions, renditions }` |
 | `POST /api/transcode/status` | 查询转码进度（支持按 `mode` 筛选 + 返回全量 `streams` 映射） | 入：`{ bucket, object_key, mode? }`<br>出：`{ id, status, mode, progress, derived_bytes, encode_sec, streams, error }` |
 | `DELETE /api/derived` | 删源视频后清理 `.stream-media/{etag}/`（支持按编码单独清理） | 入：`{ bucket, object_key, etag?, mode?: "all"\|"h264"\|"h265"\|"remux" }`<br>出：`{ deleted_index, gc_objects }` |

@@ -237,7 +237,7 @@
           </div>
         </div>
 
-        <div class="grid5" style="margin-top:10px;">
+        <div class="grid4" style="margin-top:10px;">
           <div class="field">
             <label>transcode.mode（转码编码）</label>
             <select id="pg-mode" onchange="syncResControls()">
@@ -247,17 +247,9 @@
             </select>
           </div>
           <div class="field">
-            <label>play.prefer（播放策略）</label>
-            <select id="pg-prefer">
-              <option value="auto">auto（智能决策）</option>
-              <option value="cmaf">cmaf（优先自适应流）</option>
-              <option value="direct">direct（优先原画直通）</option>
-            </select>
-          </div>
-          <div class="field">
             <label>play.codec / status.mode</label>
             <select id="pg-codec">
-              <option value="">自动（返回全部 streams）</option>
+              <option value="">自动（有转码优先，否则直通）</option>
               <option value="h264">h264</option>
               <option value="h265">h265</option>
               <option value="remux">remux</option>
@@ -404,8 +396,7 @@
           <thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
           <tbody>
             <tr><td class="mono">bucket / object_key</td><td class="mono">string</td><td>是</td><td>业务方自有 S3 Bucket 与视频对象 Key</td></tr>
-            <tr><td class="mono">prefer</td><td class="mono">string</td><td>否</td><td><code>auto</code>（默认）/ <code>direct</code> / <code>cmaf</code></td></tr>
-            <tr><td class="mono">codec</td><td class="mono">string</td><td>否</td><td>指定优先返回哪种编码流：<code>h264</code> / <code>h265</code> / <code>remux</code></td></tr>
+            <tr><td class="mono">codec</td><td class="mono">string</td><td>否</td><td>直接指定播放编码：<code>h264</code> / <code>h265</code> / <code>remux</code>（指定后精准命中该编码，未转码返回 <code>needs_transcode</code>）；省略时优先返回已就绪转码流，尚未转码且源片浏览器可播时自动走 <code>direct</code> 原画直通</td></tr>
             <tr><td class="mono">viewer_id</td><td class="mono">string</td><td>否</td><td>终端用户 ID，用于按用户区分观看断点</td></tr>
             <tr><td class="mono">ttl_sec</td><td class="mono">int</td><td>否</td><td>链接与令牌有效期（60~86400s，默认 7200s）</td></tr>
           </tbody>
@@ -610,12 +601,12 @@ curl -sS -X POST ${BASE}/api/transcode/status \\
   -H "Content-Type: application/json" \\
   -d '{"bucket":"your-bucket","object_key":"videos/demo.mp4","mode":"h265"}'
 
-# 3. 获取播放地址（优先返回 H.265 流）
+# 3. 获取播放地址（直接指定 H.265 流）
 curl -sS -X POST ${BASE}/api/play \\
   -H "X-S3-Access-Key: YOUR_AK" \\
   -H "X-S3-Secret-Key: YOUR_SK" \\
   -H "Content-Type: application/json" \\
-  -d '{"bucket":"your-bucket","object_key":"videos/demo.mp4","prefer":"cmaf","codec":"h265"}'`
+  -d '{"bucket":"your-bucket","object_key":"videos/demo.mp4","codec":"h265"}'`
       },
       python: {
         cap: "Python — 指定编码与分辨率列表封装示例",
@@ -713,7 +704,6 @@ resp, err := http.DefaultClient.Do(req)`
         sk: document.getElementById("pg-sk").value.trim(),
         bucket: document.getElementById("pg-bucket").value.trim(),
         key: document.getElementById("pg-key").value.trim(),
-        prefer: document.getElementById("pg-prefer").value,
         codec: document.getElementById("pg-codec").value,
         mode: document.getElementById("pg-mode").value,
         delMode: document.getElementById("pg-del-mode").value,
@@ -1322,7 +1312,6 @@ resp, err := http.DefaultClient.Do(req)`
       const body = {
         bucket: inp.bucket,
         object_key: inp.key,
-        prefer: inp.prefer,
         viewer_id: inp.viewer,
       };
       const wantCodec = overrideCodec || inp.codec;
@@ -1348,7 +1337,7 @@ resp, err := http.DefaultClient.Do(req)`
       // If any stream is currently running/queued, resume auto-polling smoothly
       const runningMode = Object.keys(STATE.streams).find((k) => STATE.streams[k].status === "running" || STATE.streams[k].status === "queued");
       if (runningMode && !STATE.pollTimer) {
-        startPolling(runningMode);
+        startPolling(wantCodec || runningMode);
       }
 
       const hasPlayable = !!(r.data.direct_url || Object.keys(r.data.streams || {}).length > 0);
@@ -1359,21 +1348,27 @@ resp, err := http.DefaultClient.Do(req)`
 
       box.classList.add("show");
       document.getElementById("pg-preview-title").textContent =
-        "决策结果: mode = " + r.data.mode + (r.data.active_codec ? " (" + r.data.active_codec.toUpperCase() + ")" : "");
+        "决策结果: mode = " + r.data.mode + (r.data.active_codec ? " (" + r.data.active_codec.toUpperCase() + ")" : (wantCodec ? " (请求 " + wantCodec.toUpperCase() + ")" : ""));
 
       // Decide what to load in the player
       if (r.data.mode === "cmaf" && r.data.active_codec && r.data.streams && r.data.streams[r.data.active_codec]) {
         await loadCmafStream(r.data, r.data.active_codec, "auto");
-      } else if (overrideCodec && r.data.streams && r.data.streams[overrideCodec]) {
-        await loadCmafStream(r.data, overrideCodec, "auto");
       } else if (r.data.mode === "direct" && r.data.direct_url) {
         await loadDirectStream(r.data);
-      } else if (r.data.active_codec && r.data.streams && r.data.streams[r.data.active_codec]) {
-        await loadCmafStream(r.data, r.data.active_codec, "auto");
-      } else if (r.data.direct_url && !autoSelectOnly) {
-        await loadDirectStream(r.data);
       } else {
+        // Explicit codec not ready yet (needs_transcode / transcoding): keep switcher available and explain clearly
+        await destroyShaka();
+        STATE.activeSource = null;
+        document.getElementById("pg-active-badge").textContent = wantCodec
+          ? `${wantCodec.toUpperCase()} · ${r.data.mode}`
+          : r.data.mode;
         renderSourceSwitcher(r.data);
+        renderQualitySwitcher(null);
+        const hint = r.data.mode === "transcoding"
+          ? `您指定的 ${wantCodec ? wantCodec.toUpperCase() : "目标编码"} 正在转码中，完成后将自动加载试播；也可先点击上方按钮预览原画或其它已就绪编码。`
+          : `您指定的 ${wantCodec ? wantCodec.toUpperCase() : "目标编码"} 尚未转码（mode = needs_transcode），请点击上方对应卡片的【⚡ 转码】；也可点击上方视频流按钮临时预览原画或其它已就绪编码。`;
+        showPlayerAlert(hint, false);
+        updateTelemetry();
       }
     }
 
@@ -1382,7 +1377,6 @@ resp, err := http.DefaultClient.Do(req)`
         document.getElementById("pg-preview").classList.add("show");
         await loadCmafStream(STATE.lastPlay, codec, "auto");
       } else {
-        document.getElementById("pg-prefer").value = "cmaf";
         document.getElementById("pg-codec").value = codec;
         await runPlay(false, codec);
       }

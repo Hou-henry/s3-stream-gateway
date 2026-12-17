@@ -248,7 +248,6 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Bucket    string `json:"bucket"`
 		ObjectKey string `json:"object_key"`
-		Prefer    string `json:"prefer"`    // auto | direct | cmaf
 		Codec     string `json:"codec"`     // optional: h264 | h265 | remux
 		ViewerID  string `json:"viewer_id"` // optional per-end-user resume tracking
 		TTLSec    int    `json:"ttl_sec"`   // optional token & presign TTL (60..86400)
@@ -315,6 +314,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		EncodeSec    float64     `json:"encode_sec"`
 	}
 	readyStreams := map[string]playStreamResp{}
+	readyFlags := map[string]bool{}
 	for _, mName := range []string{"h264", "h265", "remux"} {
 		if sst, ok := rec.Streams[mName]; ok && sst.Status == "ready" {
 			dir := ModeSubDir(mName)
@@ -329,24 +329,11 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 				DerivedBytes: sst.DerivedBytes,
 				EncodeSec:    sst.EncodeSec,
 			}
+			readyFlags[mName] = true
 		}
 	}
 
-	activeCodec := ""
-	if strings.TrimSpace(req.Codec) != "" {
-		want := NormalizeMode(req.Codec)
-		if _, ok := readyStreams[want]; ok {
-			activeCodec = want
-		}
-	}
-	if activeCodec == "" {
-		for _, mName := range []string{"h264", "h265", "remux"} {
-			if _, ok := readyStreams[mName]; ok {
-				activeCodec = mName
-				break
-			}
-		}
-	}
+	mode, activeCodec := decidePlayMode(rec, req.Codec, readyFlags)
 
 	var dashURL, hlsURL string
 	if activeCodec != "" {
@@ -376,25 +363,6 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	prefer := strings.ToLower(strings.TrimSpace(req.Prefer))
-	mode := "needs_transcode"
-	switch {
-	case prefer == "cmaf" && hasCMAF:
-		mode = "cmaf"
-	case prefer == "direct" && rec.CanDirectPlay:
-		mode = "direct"
-	case strings.TrimSpace(req.Codec) != "" && activeCodec != "":
-		mode = "cmaf"
-	case hasCMAF && !rec.CanDirectPlay:
-		mode = "cmaf"
-	case rec.CanDirectPlay:
-		mode = "direct"
-	case hasCMAF:
-		mode = "cmaf"
-	case rec.CMAFStatus == "queued" || rec.CMAFStatus == "running":
-		mode = "transcoding"
-	}
-
 	prog, _ := s.db.GetProgress(rec.ID, req.ViewerID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -412,6 +380,36 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		"progress":       prog,
 		"media":          rec,
 	})
+}
+
+func decidePlayMode(rec *MediaRecord, reqCodec string, readyCodecs map[string]bool) (mode, activeCodec string) {
+	want := ""
+	if strings.TrimSpace(reqCodec) != "" {
+		want = NormalizeMode(reqCodec)
+	}
+
+	if want != "" {
+		if readyCodecs[want] {
+			return "cmaf", want
+		}
+		if sst, ok := rec.Streams[want]; ok && (sst.Status == "queued" || sst.Status == "running") {
+			return "transcoding", ""
+		}
+		return "needs_transcode", ""
+	}
+
+	for _, mName := range []string{"h264", "h265", "remux"} {
+		if readyCodecs[mName] {
+			return "cmaf", mName
+		}
+	}
+	if rec.CanDirectPlay {
+		return "direct", ""
+	}
+	if rec.CMAFStatus == "queued" || rec.CMAFStatus == "running" {
+		return "transcoding", ""
+	}
+	return "needs_transcode", ""
 }
 
 func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
