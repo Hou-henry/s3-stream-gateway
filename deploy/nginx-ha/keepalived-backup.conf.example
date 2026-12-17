@@ -1,0 +1,40 @@
+# /etc/keepalived/keepalived.conf (BACKUP 示例：10.19.1.93)
+global_defs {
+    router_id S3_STREAM_LB_BACKUP
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_nginx_stream {
+    script "/etc/keepalived/chk_nginx_stream.sh"
+    interval 1
+    weight -30
+    fall 2
+    rise 2
+}
+
+vrrp_instance VI_S3_STREAM_GW {
+    state BACKUP
+    interface eth0
+    virtual_router_id 88
+    priority 100
+    advert_int 1
+
+    unicast_src_ip 10.19.1.93
+    unicast_peer {
+        10.19.1.92
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass s3gw8088
+    }
+
+    virtual_ipaddress {
+        10.19.1.99/16 dev eth0 label eth0:s3gw
+    }
+
+    track_script {
+        chk_nginx_stream
+    }
+}

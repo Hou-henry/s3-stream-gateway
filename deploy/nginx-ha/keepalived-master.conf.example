@@ -1,0 +1,41 @@
+# /etc/keepalived/keepalived.conf (MASTER 示例：10.19.1.92)
+global_defs {
+    router_id S3_STREAM_LB_MASTER
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_nginx_stream {
+    script "/etc/keepalived/chk_nginx_stream.sh"
+    interval 1
+    weight -30
+    fall 2
+    rise 2
+}
+
+vrrp_instance VI_S3_STREAM_GW {
+    state MASTER
+    interface eth0
+    virtual_router_id 88
+    priority 110
+    advert_int 1
+
+    # 采用单播 VRRP，避免虚拟化/云网段屏蔽组播导致双主脑裂
+    unicast_src_ip 10.19.1.92
+    unicast_peer {
+        10.19.1.93
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass s3gw8088
+    }
+
+    virtual_ipaddress {
+        10.19.1.99/16 dev eth0 label eth0:s3gw
+    }
+
+    track_script {
+        chk_nginx_stream
+    }
+}

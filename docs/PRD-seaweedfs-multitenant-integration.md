@@ -98,8 +98,9 @@ flowchart LR
 
 ## 4. 部署拓扑与隔离说明
 
-### 4.1 测试集群高可用部署（旧服务 `:8080` 保持完全不动）
-- **旧服务（不动）**：`10.19.1.93:8080`（`/opt/s3-stream-media`，`s3-stream-media.service`）
+### 4.1 测试集群高可用部署（旧服务 `:8080` 与 `:7000` 保持完全不动）
+- **旧服务（不动）**：`10.19.1.93:8080`（`/opt/s3-stream-media`）、`10.19.1.93:7000`（现有 SeaweedFS S3 LB）
+- **主备 Nginx + Keepalived 统一 VIP 入口**：**`http://10.19.1.99:8088`**（`/docs` 在线文档；`10.19.1.92:8088` 主 priority 110 / `10.19.1.93:8088` 备 priority 100，单播 VRRP）
 - **共享 PostgreSQL**：`10.19.1.91:5432`（库名 `vod`）
 - **双活无状态网关（`--role=api`）**：
   - `Gateway-1`：`10.19.1.93:8090`（`s3-stream-gateway.service`）
@@ -107,6 +108,7 @@ flowchart LR
 - **双节点弹性 Worker（`--role=worker`）**：
   - `Worker-1`：`10.19.1.93`（`s3-stream-gateway-worker.service`，健康探针 `:8095/healthz`）
   - `Worker-2`：`10.19.1.92`（`s3-stream-gateway-worker.service`，健康探针 `:8095/healthz`）
+- **高可用演练验收报告**：详见 [HA-ACCEPTANCE-REPORT.md](HA-ACCEPTANCE-REPORT.md) 与自动化演练脚本 [scripts/ha_chaos_test.mjs](../scripts/ha_chaos_test.mjs)（全部 6 项故障演练已通过）。
 
 ### 4.2 生产集群建议（40C / 126GB × 8→16 物理机）
 - **网关层**：任选 2~3 台部署 `--role=api`，前端挂 Nginx / HAProxy VIP 探活 `/api/health`。

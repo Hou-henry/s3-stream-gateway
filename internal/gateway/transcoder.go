@@ -606,7 +606,7 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 				p, sec, enc := curProgress, curEncSec, curEncoder
 				progMu.Unlock()
 
-				hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				hctx, hcancel := context.WithTimeout(context.Background(), 12*time.Second)
 				owned, herr := t.db.HeartbeatJob(hctx, job.ID, t.cfg.NodeID, t.cfg.JobLeaseDuration, p, sec, enc)
 				hcancel()
 				if herr != nil {
@@ -807,6 +807,7 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 		"-v", "warning",
 		"-progress", "pipe:1",
 		"-nostats",
+		"-threads", strconv.Itoa(t.cfg.FFmpegThreads),
 		"-i", srcURL,
 	}
 
@@ -867,7 +868,15 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	)
 
 	encodeStart := time.Now()
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	// Run ffmpeg at lower scheduling priority (nice +10) so the Go worker heartbeat & /healthz
+	// goroutines are never CPU-starved inside a systemd CPUQuota cgroup.
+	var cmd *exec.Cmd
+	if niceBin, nerr := exec.LookPath("nice"); nerr == nil {
+		niceArgs := append([]string{"-n", "10", "ffmpeg"}, args...)
+		cmd = exec.CommandContext(ctx, niceBin, niceArgs...)
+	} else {
+		cmd = exec.CommandContext(ctx, "ffmpeg", args...)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return usedEnc, 0, 0, err

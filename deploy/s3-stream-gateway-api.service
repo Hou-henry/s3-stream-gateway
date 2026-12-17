@@ -12,7 +12,7 @@ ExecStart=/opt/s3-stream-gateway/s3-stream-gateway --role=api
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
-MemoryMax=2G
+MemoryLimit=512M
 
 [Install]
 WantedBy=multi-user.target

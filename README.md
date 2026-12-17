@@ -44,7 +44,7 @@ export S3_PUBLIC_ENDPOINT="http://10.19.1.93:8333"
 WORKER_HEALTH_ADDR=:8095 TRANSCODE_CONCURRENCY=2 FFMPEG_THREADS=6 ./s3-stream-gateway --role=worker
 ```
 
-systemd 模板见 [deploy/s3-stream-gateway-api.service](deploy/s3-stream-gateway-api.service) 与 [deploy/s3-stream-gateway-worker.service](deploy/s3-stream-gateway-worker.service)。
+systemd 与主备 Nginx / Keepalived 模板见 [deploy/s3-stream-gateway-api.service](deploy/s3-stream-gateway-api.service)、[deploy/s3-stream-gateway-worker.service](deploy/s3-stream-gateway-worker.service) 与 [deploy/nginx-ha/](deploy/nginx-ha/)；自动化高可用故障演练见 [scripts/ha_chaos_test.mjs](scripts/ha_chaos_test.mjs) 与 [docs/HA-ACCEPTANCE-REPORT.md](docs/HA-ACCEPTANCE-REPORT.md)。
 
 ### 2. 单机快速启动（本地开发 / SQLite 零依赖）
 ```bash

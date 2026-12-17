@@ -12,13 +12,15 @@ ExecStart=/opt/s3-stream-gateway/s3-stream-gateway --role=worker
 Restart=always
 RestartSec=5
 # Allow in-flight H.264/H.265 transcode jobs to finish gracefully on stop/upgrade
-TimeoutStopSec=1800
+# KillMode=mixed ensures SIGTERM goes ONLY to the Go main process, NOT child ffmpeg processes!
+KillMode=mixed
 KillSignal=SIGTERM
+TimeoutStopSec=1800
 LimitNOFILE=65536
-# Production 40C/126GB node: CPUQuota=1600% MemoryMax=16G
-# Test 4C node: CPUQuota=200% MemoryMax=2G
+# Production 40C/126GB node: CPUQuota=1600% MemoryLimit=16G (EL7) / MemoryMax=16G (EL8+)
+# Test 4C node: CPUQuota=200% MemoryLimit=2G
 CPUQuota=200%
-MemoryMax=2G
+MemoryLimit=2G
 
 [Install]
 WantedBy=multi-user.target
