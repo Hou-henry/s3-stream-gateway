@@ -6,12 +6,14 @@
   <title>S3 Stream Gateway — 在线接口文档与调试台</title>
   <style>
     :root {
-      --bg: #0b0e14; --surface: #121722; --surface2: #181f2e; --border: rgba(255,255,255,0.10);
+      --bg: #0b0e14; --surface: #121722; --surface2: #181f2e; --surface3: #1f293d;
+      --border: rgba(255,255,255,0.10); --border-strong: rgba(255,255,255,0.18);
       --fg: #eef2f7; --muted: #94a3b8; --primary: #38bdf8; --green: #10b981;
       --amber: #f59e0b; --red: #f43f5e; --violet: #a78bfa; --codebg: #090c12;
     }
     html[data-theme="light"] {
-      --bg: #f6f8fb; --surface: #ffffff; --surface2: #f1f5f9; --border: rgba(15,23,42,0.10);
+      --bg: #f6f8fb; --surface: #ffffff; --surface2: #f1f5f9; --surface3: #e2e8f0;
+      --border: rgba(15,23,42,0.10); --border-strong: rgba(15,23,42,0.20);
       --fg: #0f172a; --muted: #475569; --primary: #0284c7; --green: #059669;
       --amber: #d97706; --red: #e11d48; --violet: #7c3aed; --codebg: #0f172a;
     }
@@ -20,7 +22,8 @@
     code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
     a { color: var(--primary); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .topbar { position: sticky; top: 0; z-index: 20; background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+
+    .topbar { position: sticky; top: 0; z-index: 30; background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
     .brand { display: flex; align-items: center; gap: 10px; }
     .logo { width: 32px; height: 32px; border-radius: 8px; background: var(--primary); color: #fff; font-weight: 800; display: grid; place-items: center; font-size: 13px; }
     .brand h1 { margin: 0; font-size: 16px; }
@@ -28,17 +31,25 @@
     .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: var(--surface2); border: 1px solid var(--border); }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
-    .btn { padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
-    .btn:hover { border-color: var(--primary); text-decoration: none; }
+
+    .btn { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: border-color .15s, background .15s; }
+    .btn:hover:not(:disabled) { border-color: var(--primary); text-decoration: none; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .btn.green { background: rgba(16,185,129,0.16); color: var(--green); border-color: rgba(16,185,129,0.38); }
+    .btn.violet { background: rgba(167,139,250,0.16); color: var(--violet); border-color: rgba(167,139,250,0.38); }
     .btn.danger { background: rgba(244,63,94,0.14); color: var(--red); border-color: rgba(244,63,94,0.35); }
-    .layout { max-width: 1360px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 22px; align-items: start; }
-    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .sidebar { position: static !important; } }
+    .btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
+    .btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+    .layout { max-width: 1400px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: 225px minmax(0, 1fr); gap: 22px; align-items: start; }
+    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } .sidebar { position: static !important; } }
     .sidebar { position: sticky; top: 74px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
     .nav-title { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 6px; }
     .nav-title:first-child { margin-top: 0; }
     .nav-link { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px; color: var(--fg); font-size: 12.5px; }
     .nav-link:hover { background: var(--surface2); text-decoration: none; }
+
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
     .card h2 { margin: 0 0 8px; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .card h3 { margin: 14px 0 6px; font-size: 13.5px; }
@@ -47,19 +58,82 @@
     .m-GET { background: rgba(56,189,248,0.16); color: var(--primary); }
     .m-POST { background: rgba(16,185,129,0.16); color: var(--green); }
     .m-DELETE { background: rgba(244,63,94,0.16); color: var(--red); }
+
     .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
     .grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-    @media (max-width: 780px) { .grid2, .grid3, .grid4 { grid-template-columns: 1fr; } }
+    .grid5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 1120px) { .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 780px) { .grid2, .grid3, .grid4, .grid5 { grid-template-columns: 1fr; } }
+
     .field { display: flex; flex-direction: column; gap: 4px; }
-    .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .field label { font-size: 12px; color: var(--muted); font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
     .input, select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); font-size: 13px; }
-    .res-group { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+    .input:focus, select:focus { outline: none; border-color: var(--primary); }
+    .input-wrap { position: relative; display: flex; align-items: center; }
+    .input-wrap .input { padding-right: 48px; }
+    .input-eye { position: absolute; right: 6px; background: transparent; border: none; color: var(--muted); font-size: 11.5px; cursor: pointer; padding: 4px 6px; border-radius: 5px; }
+    .input-eye:hover { color: var(--fg); background: var(--surface3); }
+
+    .res-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+    .res-group { display: flex; flex-wrap: wrap; gap: 8px; }
     .res-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); font-size: 12.5px; font-weight: 600; cursor: pointer; user-select: none; }
+    .res-chip:has(input:checked) { border-color: var(--primary); background: rgba(56,189,248,0.12); }
     .res-chip input { accent-color: var(--primary); cursor: pointer; }
     .res-chip.disabled { opacity: 0.45; cursor: not-allowed; }
-    pre { margin: 8px 0 0; padding: 12px 14px; border-radius: 9px; background: var(--codebg); color: #e2e8f0; overflow-x: auto; border: 1px solid var(--border); line-height: 1.5; }
-    .code-head { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; }
+    .preset-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .preset-link { font-size: 11.5px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; }
+    .preset-link:hover { color: var(--fg); border-color: var(--primary); }
+
+    .try-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+    .poll-banner { display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 9px 12px; border-radius: 9px; background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); font-size: 12.5px; }
+    .poll-banner.show { display: flex; }
+    .spinner { width: 13px; height: 13px; border: 2px solid rgba(56,189,248,0.3); border-top-color: var(--primary); border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .dash-panel { margin-top: 14px; display: none; flex-direction: column; gap: 12px; }
+    .dash-panel.show { display: flex; }
+    .meta-strip { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); font-size: 12px; align-items: center; }
+    .meta-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); }
+    .meta-tag.ok { border-color: rgba(16,185,129,0.4); color: var(--green); }
+    .meta-tag.warn { border-color: rgba(245,158,11,0.4); color: var(--amber); }
+
+    .stream-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 13px; display: flex; flex-direction: column; gap: 8px; }
+    .stream-card.is-ready { border-color: rgba(16,185,129,0.38); }
+    .stream-card.is-running { border-color: rgba(56,189,248,0.48); }
+    .stream-card.is-failed { border-color: rgba(244,63,94,0.42); }
+    .sc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .sc-title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 6px; }
+    .st-pill { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; font-family: ui-monospace, monospace; }
+    .st-ready { background: rgba(16,185,129,0.16); color: var(--green); }
+    .st-running { background: rgba(56,189,248,0.18); color: var(--primary); }
+    .st-queued { background: rgba(245,158,11,0.18); color: var(--amber); }
+    .st-failed { background: rgba(244,63,94,0.18); color: var(--red); }
+    .st-none { background: var(--surface); color: var(--muted); }
+    .prog-track { height: 6px; border-radius: 999px; background: var(--surface); overflow: hidden; border: 1px solid var(--border); }
+    .prog-fill { height: 100%; border-radius: 999px; background: var(--primary); transition: width .35s ease; }
+    .prog-fill.ready { background: var(--green); }
+    .prog-fill.failed { background: var(--red); }
+    .rend-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+    .rend-tag { font-size: 11px; padding: 2px 6px; border-radius: 5px; background: var(--surface); border: 1px solid var(--border); font-family: ui-monospace, monospace; }
+    .sc-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 2px; }
+
+    .preview-box { margin-top: 14px; padding: 14px; border-radius: 12px; background: var(--surface2); border: 1px solid var(--border); display: none; }
+    .preview-box.show { display: block; }
+    .player-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .player-subbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); }
+    .bar-group { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .bar-label { font-size: 11.5px; color: var(--muted); font-weight: 700; margin-right: 2px; }
+    .player-alert { display: none; padding: 8px 11px; border-radius: 8px; margin-bottom: 10px; font-size: 12px; background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.38); color: var(--fg); }
+    .player-alert.err { background: rgba(244,63,94,0.14); border-color: rgba(244,63,94,0.40); }
+    .player-alert.show { display: block; }
+    video { width: 100%; max-height: 440px; border-radius: 9px; background: #000; display: block; }
+    .stats-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; padding: 8px 11px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); font-size: 11.5px; color: var(--muted); justify-content: space-between; align-items: center; }
+    .stats-items { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .stats-items strong { color: var(--fg); }
+
+    pre { margin: 8px 0 0; padding: 12px 14px; border-radius: 9px; background: var(--codebg); color: #e2e8f0; overflow-x: auto; border: 1px solid var(--border); line-height: 1.5; max-height: 420px; }
+    .code-head { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; gap: 8px; flex-wrap: wrap; }
     table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12.5px; }
     th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 600; }
@@ -68,12 +142,11 @@
     .tab-bar { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 4px; }
     .tab-btn { padding: 5px 10px; border-radius: 6px; font-size: 12px; border: 1px solid var(--border); background: var(--surface2); color: var(--fg); cursor: pointer; }
     .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
-    .try-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-    .resp-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; }
-    .preview-box { margin-top: 12px; padding: 12px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); }
-    video { width: 100%; max-height: 360px; border-radius: 8px; background: #000; }
+    .resp-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; font-size: 12px; }
     .ep-path { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; }
     .warn-note { padding: 10px 12px; border-radius: 8px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.32); font-size: 12.5px; margin-top: 10px; }
+    details.adv { margin-top: 10px; }
+    details.adv summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 600; user-select: none; }
   </style>
 </head>
 <body>
@@ -81,7 +154,7 @@
     <div class="brand">
       <div class="logo">S3</div>
       <div>
-        <h1>S3 Stream Gateway — 在线接口文档 (v2.2)</h1>
+        <h1>S3 Stream Gateway — 在线接口文档与调试台 (v2.2)</h1>
         <div class="sub mono" id="base-url-sub">Loading...</div>
       </div>
     </div>
@@ -134,8 +207,14 @@
       </section>
 
       <section class="card" id="playground">
-        <h2>在线调试台（Try It Out · 实时调用当前集群）</h2>
-        <p class="muted" style="margin:0 0 12px;">填入测试账号的 S3 凭证与目标对象（仅保存在当前页面内存），自由勾选要转码的编码与分辨率组合，实时联调并支持原地试播。</p>
+        <h2>
+          在线调试台（Try It Out · 内置 Shaka Player 全链路联调）
+          <span class="pill mono" id="browser-cap-pill" style="font-size:11px; font-weight:500;">检测浏览器解码能力...</span>
+        </h2>
+        <p class="muted" style="margin:0 0 12px;">
+          填入测试账号的 S3 凭证与目标对象（仅驻留当前页面内存，刷新即清空），支持实时触发 H.264 / H.265 / Remux 转码、自动轮询进度、原地 Shaka DASH / HLS 试播、实时切换清晰度与编码、断点保存与续播、以及按编码精准清理。
+        </p>
+
         <div class="grid2">
           <div class="field">
             <label>X-S3-Access-Key</label>
@@ -143,7 +222,10 @@
           </div>
           <div class="field">
             <label>X-S3-Secret-Key</label>
-            <input class="input mono" id="pg-sk" type="password" placeholder="对应 S3 Secret Key" autocomplete="off" />
+            <div class="input-wrap">
+              <input class="input mono" id="pg-sk" type="password" placeholder="对应 S3 Secret Key" autocomplete="off" />
+              <button class="input-eye" type="button" onclick="toggleSecretVisibility(this)">显示</button>
+            </div>
           </div>
           <div class="field">
             <label>bucket（业务方自有 Bucket）</label>
@@ -151,25 +233,25 @@
           </div>
           <div class="field">
             <label>object_key（桶内视频对象路径）</label>
-            <input class="input mono" id="pg-key" placeholder="例如 demo.mp4 或 media/video.mkv" />
+            <input class="input mono" id="pg-key" placeholder="例如 media/video.mp4 或 demo.mkv" />
           </div>
         </div>
 
-        <div class="grid4" style="margin-top:10px;">
+        <div class="grid5" style="margin-top:10px;">
           <div class="field">
             <label>transcode.mode（转码编码）</label>
             <select id="pg-mode" onchange="syncResControls()">
               <option value="h264">h264（通用 H.264）</option>
-              <option value="h265">h265（HEVC · 省约 35% 码率）</option>
+              <option value="h265">h265（HEVC · 省约 35%）</option>
               <option value="remux">remux（无损封装 · 仅原画）</option>
             </select>
           </div>
           <div class="field">
-            <label>play.prefer（播放偏好）</label>
+            <label>play.prefer（播放策略）</label>
             <select id="pg-prefer">
               <option value="auto">auto（智能决策）</option>
-              <option value="direct">direct（优先原画直通）</option>
               <option value="cmaf">cmaf（优先自适应流）</option>
+              <option value="direct">direct（优先原画直通）</option>
             </select>
           </div>
           <div class="field">
@@ -182,39 +264,131 @@
             </select>
           </div>
           <div class="field">
+            <label>delete.mode（清理范围）</label>
+            <select id="pg-del-mode">
+              <option value="all">all（全清产物+索引）</option>
+              <option value="h264">h264（仅清 H.264）</option>
+              <option value="h265">h265（仅清 H.265）</option>
+              <option value="remux">remux（仅清 Remux）</option>
+            </select>
+          </div>
+          <div class="field">
             <label>viewer_id（断点用户 ID）</label>
             <input class="input mono" id="pg-viewer" value="demo-user" />
           </div>
         </div>
 
-        <div class="field" style="margin-top:10px;">
-          <label>transcode.resolutions（勾选要生成的分辨率，可单选或多选；不勾选则按源片高度自动生成默认阶梯）</label>
-          <div class="res-group" id="pg-res-group">
-            <label class="res-chip"><input type="checkbox" value="original" /> 原画 (original)</label>
-            <label class="res-chip"><input type="checkbox" value="1080p" checked /> 1080p</label>
-            <label class="res-chip"><input type="checkbox" value="720p" checked /> 720p</label>
-            <label class="res-chip"><input type="checkbox" value="360p" /> 360p</label>
+        <div class="field" style="margin-top:12px;">
+          <label>
+            <span>transcode.resolutions（自由勾选 1~4 档，不勾选则由后端按源片高度智能决定默认阶梯）</span>
+          </label>
+          <div class="res-row">
+            <div class="res-group" id="pg-res-group">
+              <label class="res-chip"><input type="checkbox" value="original" onchange="rememberResSelection()" /> 原画 (original)</label>
+              <label class="res-chip"><input type="checkbox" value="1080p" checked onchange="rememberResSelection()" /> 1080p</label>
+              <label class="res-chip"><input type="checkbox" value="720p" checked onchange="rememberResSelection()" /> 720p</label>
+              <label class="res-chip"><input type="checkbox" value="360p" onchange="rememberResSelection()" /> 360p</label>
+            </div>
+            <div class="preset-group" id="pg-res-presets">
+              <button type="button" class="preset-link" onclick="applyResPreset(['original','1080p','720p','360p'])">全选 4 档</button>
+              <button type="button" class="preset-link" onclick="applyResPreset(['1080p','720p'])">1080p+720p</button>
+              <button type="button" class="preset-link" onclick="applyResPreset(['original','360p'])">原画+360p</button>
+              <button type="button" class="preset-link" onclick="applyResPreset(['original'])">仅原画</button>
+              <button type="button" class="preset-link" onclick="applyResPreset([])">清空(默认阶梯)</button>
+            </div>
           </div>
         </div>
 
+        <details class="adv">
+          <summary>高级选项（ttl_sec 令牌有效期 / 已删源对象按 etag 清理 / 手动进度位置）</summary>
+          <div class="grid3" style="margin-top:8px;">
+            <div class="field">
+              <label>play.ttl_sec（令牌有效期 60~86400s）</label>
+              <input class="input mono" id="pg-ttl" type="number" min="60" max="86400" value="7200" />
+            </div>
+            <div class="field">
+              <label>delete.etag（可选，源已删除时直接按 ETag 清理）</label>
+              <input class="input mono" id="pg-etag" placeholder="留空自动按 bucket+object_key 解析" />
+            </div>
+            <div class="field">
+              <label>progress.position（留空则读取下方播放器当前秒数）</label>
+              <input class="input mono" id="pg-pos" type="number" min="0" step="0.1" placeholder="例如 42.5" />
+            </div>
+          </div>
+        </details>
+
         <div class="try-bar">
           <button class="btn primary" onclick="runPlay()">▶ POST /api/play</button>
-          <button class="btn" onclick="runTranscode(false)">⚡ POST /api/transcode</button>
+          <button class="btn green" onclick="runTranscode(false)">⚡ POST /api/transcode</button>
           <button class="btn" onclick="runTranscode(true)">↻ 强制重跑 (force)</button>
           <button class="btn" onclick="runStatus()">🔍 POST /api/transcode/status</button>
+          <button class="btn violet" onclick="runSaveProgress()">💾 POST /api/progress</button>
           <button class="btn" onclick="runHealth()">♥ GET /api/health</button>
           <button class="btn danger" onclick="runDelete()">🗑 DELETE /api/derived</button>
         </div>
 
-        <div class="resp-meta mono" id="pg-meta"></div>
-        <pre id="pg-resp">// 点击上方按钮发起真实请求，此处展示响应 JSON</pre>
-        <div class="preview-box" id="pg-preview" style="display:none;">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:8px;">
-            <strong id="pg-preview-title">返回链接原地试播</strong>
-            <div style="display:flex; gap:8px; flex-wrap:wrap;" id="pg-preview-links"></div>
+        <div class="poll-banner" id="pg-poll-banner">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span class="spinner"></span>
+            <span id="pg-poll-text">正在自动轮询转码进度（每 2 秒）...</span>
           </div>
-          <video id="pg-video" controls playsinline></video>
+          <button class="btn sm" onclick="stopPolling()">停止自动轮询</button>
         </div>
+
+        <!-- Visual Media Metadata + Multi-Codec Stream Status Cards -->
+        <div class="dash-panel" id="pg-dash">
+          <div class="meta-strip mono" id="pg-media-strip"></div>
+          <div class="grid3" id="pg-stream-cards"></div>
+        </div>
+
+        <!-- Integrated Shaka DASH / HLS / Direct Player -->
+        <div class="preview-box" id="pg-preview">
+          <div class="player-toolbar">
+            <div class="bar-group">
+              <strong id="pg-preview-title">原地试播器</strong>
+              <span class="pill mono" id="pg-active-badge" style="font-size:11px;">未加载</span>
+            </div>
+            <div class="bar-group" id="pg-external-links"></div>
+          </div>
+
+          <div class="player-subbar">
+            <div class="bar-group" id="pg-source-switcher">
+              <span class="bar-label">视频流切换:</span>
+            </div>
+            <div class="bar-group" id="pg-quality-switcher">
+              <span class="bar-label">清晰度:</span>
+              <span class="muted" style="font-size:12px;">-</span>
+            </div>
+          </div>
+
+          <div class="player-alert" id="pg-player-alert"></div>
+          <video id="pg-video" controls playsinline></video>
+
+          <div class="stats-bar mono">
+            <div class="stats-items" id="pg-stats-items">
+              <span>引擎: <strong id="st-engine">-</strong></span>
+              <span>编码: <strong id="st-codec">-</strong></span>
+              <span>分辨率: <strong id="st-res">-</strong></span>
+              <span>码率: <strong id="st-br">-</strong></span>
+              <span>缓冲: <strong id="st-buf">-</strong></span>
+              <span>进度: <strong id="st-time">00:00 / 00:00</strong></span>
+            </div>
+            <div class="bar-group">
+              <button class="btn sm" id="btn-resume-pos" style="display:none;" onclick="seekToSavedProgress()">⏩ 从断点续播</button>
+              <button class="btn sm violet" onclick="runSaveProgress()">💾 保存当前断点</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="resp-meta mono">
+          <div id="pg-meta">就绪：点击上方任意接口按钮发起实时请求</div>
+          <div class="bar-group">
+            <button class="btn sm" onclick="toggleReqPreview()" id="btn-toggle-req" style="display:none;">查看请求体</button>
+            <button class="btn sm" onclick="copyRespJSON()">复制响应 JSON</button>
+          </div>
+        </div>
+        <pre id="pg-req-preview" style="display:none; max-height:180px;"></pre>
+        <pre id="pg-resp">// 点击上方按钮发起真实请求，此处展示响应 JSON</pre>
       </section>
 
       <section class="card" id="ep-health">
@@ -282,17 +456,35 @@
         </div>
         <div class="code-head">
           <span class="muted mono" id="ex-caption">cURL 快速验证</span>
-          <button class="btn" onclick="copyExample()">复制代码</button>
+          <button class="btn sm" onclick="copyExample()">复制代码</button>
         </div>
         <pre id="ex-code"></pre>
       </section>
     </main>
   </div>
 
+  <!-- Local self-hosted Shaka Player bundle (zero external CDN dependency) -->
+  <script src="/docs/shaka-player.compiled.js"></script>
   <script>
     const BASE = window.location.origin;
     document.getElementById("base-url-sub").textContent = BASE + " · OpenAPI 3.0.3 · H.264 / H.265 / Remux";
     document.querySelectorAll(".js-base").forEach((el) => { el.textContent = BASE; });
+
+    // Global playground state
+    const STATE = {
+      lastTarget: "",         // "bucket/key" to auto-clear stale cards on target switch
+      lastPlay: null,         // Latest POST /api/play response
+      lastMedia: null,        // Latest media metadata object
+      streams: {},            // Latest per-codec stream map (merged from play/status)
+      savedProgress: null,    // Latest progress record from /api/play or /api/progress
+      activeSource: null,     // { kind: 'direct'|'cmaf', codec: 'h264'|'h265'|'remux'|'', proto: 'dash'|'hls'|'direct' }
+      shakaPlayer: null,
+      pollTimer: null,
+      pollTargetMode: "",
+      statsTimer: null,
+      rememberedRes: ["1080p", "720p"],
+      lastReqText: "",
+    };
 
     const themeBtn = document.getElementById("theme-toggle");
     themeBtn.addEventListener("click", () => {
@@ -302,9 +494,77 @@
       themeBtn.textContent = next === "dark" ? "切换浅色" : "切换深色";
     });
 
+    function escHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function fmtBytes(b) {
+      if (!b || b <= 0) return "0 B";
+      const u = ["B", "KB", "MB", "GB"];
+      let i = 0, v = b;
+      while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+      return (i === 0 ? v : v.toFixed(2)) + " " + u[i];
+    }
+
+    function fmtTime(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return "00:00";
+      const s = Math.floor(sec);
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      const pad = (n) => String(n).padStart(2, "0");
+      return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+    }
+
+    function checkBrowserCapabilities() {
+      const v = document.createElement("video");
+      const shakaOk = !!(window.shaka && shaka.Player && shaka.Player.isBrowserSupported());
+      const mseHevc = !!(window.MediaSource && MediaSource.isTypeSupported && (
+        MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') ||
+        MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"')
+      ));
+      const nativeHls = !!v.canPlayType("application/vnd.apple.mpegurl");
+      const nativeHevc = !!(v.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') || v.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"'));
+      return { shakaOk, mseHevc, nativeHls, nativeHevc, anyHevc: mseHevc || nativeHevc || nativeHls };
+    }
+
+    const CAPS = checkBrowserCapabilities();
+    (function renderCapPill() {
+      const pill = document.getElementById("browser-cap-pill");
+      const parts = [];
+      parts.push(CAPS.shakaOk ? "Shaka DASH ✓" : "Shaka 不可用");
+      parts.push(CAPS.anyHevc ? "HEVC 硬解 ✓" : "HEVC 未检测到");
+      if (CAPS.nativeHls) parts.push("原生 HLS ✓");
+      pill.textContent = parts.join(" · ");
+    })();
+
+    function toggleSecretVisibility(btn) {
+      const inp = document.getElementById("pg-sk");
+      const isPwd = inp.type === "password";
+      inp.type = isPwd ? "text" : "password";
+      btn.textContent = isPwd ? "隐藏" : "显示";
+    }
+
+    function rememberResSelection() {
+      const mode = document.getElementById("pg-mode").value;
+      if (mode !== "remux") {
+        STATE.rememberedRes = Array.from(document.querySelectorAll("#pg-res-group input:checked")).map((cb) => cb.value);
+      }
+    }
+
+    function applyResPreset(list) {
+      if (document.getElementById("pg-mode").value === "remux") return;
+      const set = new Set(list);
+      document.querySelectorAll("#pg-res-group input").forEach((cb) => { cb.checked = set.has(cb.value); });
+      STATE.rememberedRes = [...list];
+    }
+
     function syncResControls() {
       const mode = document.getElementById("pg-mode").value;
       const isRemux = mode === "remux";
+      const presetBtns = document.querySelectorAll("#pg-res-presets button");
+      presetBtns.forEach((b) => { b.disabled = isRemux; });
+      const remSet = new Set(STATE.rememberedRes);
       document.querySelectorAll("#pg-res-group .res-chip").forEach((chip) => {
         const cb = chip.querySelector("input");
         if (isRemux) {
@@ -313,6 +573,7 @@
           chip.classList.add("disabled");
         } else {
           cb.disabled = false;
+          cb.checked = remSet.has(cb.value);
           chip.classList.remove("disabled");
         }
       });
@@ -325,7 +586,7 @@
         const data = await res.json();
         const encs = data.encoders ? Object.entries(data.encoders).filter(([,v]) => v).map(([k,v]) => k + ":" + v).join(" / ") : data.encoder;
         document.getElementById("health-pill").innerHTML =
-          '<span class="dot"></span> ' + data.s3_endpoint + ' · ' + encs + ' (并发 ' + data.transcode_concurrency + ' / ' + data.ffmpeg_threads + '核)';
+          '<span class="dot"></span> ' + escHtml(data.s3_endpoint) + ' · ' + escHtml(encs) + ' (并发 ' + escHtml(data.transcode_concurrency) + ' / ' + escHtml(data.ffmpeg_threads) + '核)';
       } catch {
         document.getElementById("health-pill").textContent = "健康检查失败";
       }
@@ -371,11 +632,11 @@ def start_transcode(bucket: str, key: str, mode: str = "h265", resolutions=None)
     r.raise_for_status()
     return r.json()
 
-def get_play_info(bucket: str, key: str, codec: str = ""):
+def get_play_info(bucket: str, key: str, codec: str = "", ttl_sec: int = 7200):
     r = requests.post(
         f"{GATEWAY}/api/play",
         headers=HEADERS,
-        json={"bucket": bucket, "object_key": key, "codec": codec},
+        json={"bucket": bucket, "object_key": key, "codec": codec, "ttl_sec": ttl_sec},
         timeout=30,
     )
     r.raise_for_status()
@@ -392,24 +653,28 @@ req.Header.Set("X-S3-Secret-Key", sk)
 resp, err := http.DefaultClient.Do(req)`
       },
       web: {
-        cap: "Web 前端 — 兼容 H.264 / H.265 的自适应播放示例",
+        cap: "Web 前端 — 使用 Shaka Player 播放 DASH / 切换分辨率 / 兼容 Safari HLS",
         code: () => `async function playVideo(videoEl, playResp) {
   if (playResp.mode === "direct") {
     videoEl.src = playResp.direct_url;
     return videoEl.play();
   }
   if (playResp.mode === "cmaf") {
-    // Safari / iOS 原生支持 H.264 与 H.265 CMAF HLS
+    shaka.polyfill.installAll();
+    if (shaka.Player.isBrowserSupported() && playResp.dash_url) {
+      const player = new shaka.Player();
+      await player.attach(videoEl);
+      await player.load(playResp.dash_url);
+      // 列出所有可选分辨率轨道并按需锁档：
+      // const tracks = player.getVariantTracks();
+      // player.configure({ abr: { enabled: false } });
+      // player.selectVariantTrack(tracks[0], true);
+      return videoEl.play();
+    }
     if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
       videoEl.src = playResp.hls_url;
       return videoEl.play();
     }
-    // Chrome / Edge / Firefox 使用 Shaka Player 播放 DASH
-    shaka.polyfill.installAll();
-    const player = new shaka.Player();
-    await player.attach(videoEl);
-    await player.load(playResp.dash_url);
-    return videoEl.play();
   }
 }`
       }
@@ -427,8 +692,22 @@ resp, err := http.DefaultClient.Do(req)`
       navigator.clipboard?.writeText(document.getElementById("ex-code").textContent);
     }
 
+    function copyRespJSON() {
+      navigator.clipboard?.writeText(document.getElementById("pg-resp").textContent);
+    }
+
+    function toggleReqPreview() {
+      const el = document.getElementById("pg-req-preview");
+      const btn = document.getElementById("btn-toggle-req");
+      const open = el.style.display === "none";
+      el.style.display = open ? "block" : "none";
+      btn.textContent = open ? "隐藏请求体" : "查看请求体";
+    }
+
     function getInputs() {
       const res = Array.from(document.querySelectorAll("#pg-res-group input:checked")).map((cb) => cb.value);
+      const ttlRaw = parseInt(document.getElementById("pg-ttl").value, 10);
+      const posRaw = document.getElementById("pg-pos").value.trim();
       return {
         ak: document.getElementById("pg-ak").value.trim(),
         sk: document.getElementById("pg-sk").value.trim(),
@@ -437,12 +716,16 @@ resp, err := http.DefaultClient.Do(req)`
         prefer: document.getElementById("pg-prefer").value,
         codec: document.getElementById("pg-codec").value,
         mode: document.getElementById("pg-mode").value,
+        delMode: document.getElementById("pg-del-mode").value,
+        etag: document.getElementById("pg-etag").value.trim(),
         resolutions: res,
         viewer: document.getElementById("pg-viewer").value.trim(),
+        ttlSec: Number.isFinite(ttlRaw) ? ttlRaw : 7200,
+        manualPos: posRaw === "" ? null : parseFloat(posRaw),
       };
     }
 
-    async function callApi(method, path, bodyObj, needAuth = true) {
+    async function callApi(method, path, bodyObj, needAuth = true, silent = false) {
       const inp = getInputs();
       const headers = {};
       if (bodyObj) headers["Content-Type"] = "application/json";
@@ -454,8 +737,13 @@ resp, err := http.DefaultClient.Do(req)`
         headers["X-S3-Access-Key"] = inp.ak;
         headers["X-S3-Secret-Key"] = inp.sk;
       }
+      if (!silent) {
+        STATE.lastReqText = method + " " + path + (bodyObj ? "\n" + JSON.stringify(bodyObj, null, 2) : "");
+        document.getElementById("pg-req-preview").textContent = STATE.lastReqText;
+        document.getElementById("btn-toggle-req").style.display = "inline-flex";
+        document.getElementById("pg-meta").textContent = "请求中: " + method + " " + path + " ...";
+      }
       const t0 = performance.now();
-      document.getElementById("pg-meta").textContent = "请求中: " + method + " " + path + " ...";
       try {
         const res = await fetch(path, {
           method,
@@ -468,98 +756,745 @@ resp, err := http.DefaultClient.Do(req)`
         try { data = JSON.parse(text); } catch { data = text; }
         const okCol = res.ok ? "var(--green)" : "var(--red)";
         document.getElementById("pg-meta").innerHTML =
-          '<strong style="color:' + okCol + '">HTTP ' + res.status + '</strong> · ' + ms + ' ms · ' + method + ' ' + path;
+          '<strong style="color:' + okCol + '">HTTP ' + res.status + '</strong> · ' + ms + ' ms · ' + escHtml(method + ' ' + path) +
+          (silent ? ' <span class="muted">(自动轮询)</span>' : '');
         document.getElementById("pg-resp").textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);
-        return { ok: res.ok, data };
+        return { ok: res.ok, status: res.status, data };
       } catch (err) {
-        document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请求异常: ' + err.message + '</span>';
+        document.getElementById("pg-meta").innerHTML = '<span style="color:var(--red)">请求异常: ' + escHtml(err.message) + '</span>';
         return null;
       }
     }
 
-    async function runHealth() {
-      document.getElementById("pg-preview").style.display = "none";
-      await callApi("GET", "/api/health", null, false);
+    function stopPolling() {
+      if (STATE.pollTimer) {
+        clearTimeout(STATE.pollTimer);
+        STATE.pollTimer = null;
+      }
+      STATE.pollTargetMode = "";
+      document.getElementById("pg-poll-banner").classList.remove("show");
     }
 
-    async function runPlay() {
+    function startPolling(targetMode) {
+      stopPolling();
+      STATE.pollTargetMode = targetMode || "";
+      const banner = document.getElementById("pg-poll-banner");
+      banner.classList.add("show");
+      document.getElementById("pg-poll-text").textContent =
+        "正在自动轮询" + (targetMode ? " [" + targetMode.toUpperCase() + "]" : "") + " 转码进度（每 2 秒）...";
+
+      const tick = async () => {
+        const inp = getInputs();
+        if (!inp.ak || !inp.sk || !inp.bucket || !inp.key) {
+          stopPolling();
+          return;
+        }
+        const body = { bucket: inp.bucket, object_key: inp.key };
+        if (STATE.pollTargetMode) body.mode = STATE.pollTargetMode;
+        const r = await callApi("POST", "/api/transcode/status", body, true, true);
+        if (!r || !r.ok || !r.data) {
+          stopPolling();
+          return;
+        }
+        mergeStreams(r.data.streams || {});
+        renderDashboard();
+
+        const st = r.data.status;
+        const anyActive = Object.values(r.data.streams || {}).some((s) => s.status === "queued" || s.status === "running");
+        if (st === "queued" || st === "running" || anyActive) {
+          const pct = r.data.progress ?? 0;
+          const sec = r.data.encode_sec ? ` · 已耗时 ${r.data.encode_sec}s` : "";
+          document.getElementById("pg-poll-text").textContent =
+            `自动轮询中: ${(STATE.pollTargetMode || r.data.mode || "CMAF").toUpperCase()} · ${st} ${pct}%${sec}`;
+          STATE.pollTimer = setTimeout(tick, 2000);
+        } else {
+          stopPolling();
+          if (st === "ready") {
+            // Auto-refresh /api/play so newly ready stream gets signed URLs immediately
+            await runPlay(true, STATE.pollTargetMode || r.data.mode || "");
+          }
+        }
+      };
+      STATE.pollTimer = setTimeout(tick, 1500);
+    }
+
+    function mergeStreams(newStreams) {
+      if (!newStreams || typeof newStreams !== "object") return;
+      const merged = {};
+      for (const m of ["h264", "h265", "remux"]) {
+        const prev = STATE.streams[m] || {};
+        const incoming = newStreams[m];
+        if (incoming) {
+          merged[m] = Object.assign({}, prev, incoming);
+          // Preserve signed URLs only if status is still ready
+          if (incoming.status !== "ready") {
+            delete merged[m].dash_url;
+            delete merged[m].hls_url;
+          }
+        }
+      }
+      STATE.streams = merged;
+    }
+
+    function renderDashboard() {
+      const dash = document.getElementById("pg-dash");
+      const strip = document.getElementById("pg-media-strip");
+      const cards = document.getElementById("pg-stream-cards");
+      const m = STATE.lastMedia;
+      const hasAnyStream = Object.keys(STATE.streams).length > 0;
+      if (!m && !hasAnyStream) {
+        dash.classList.remove("show");
+        return;
+      }
+      dash.classList.add("show");
+
+      // Media metadata summary strip
+      if (m) {
+        const tags = [];
+        if (m.width && m.height) tags.push(`<span class="meta-tag">📐 ${m.width}×${m.height}</span>`);
+        if (m.video_codec) tags.push(`<span class="meta-tag">🎞 ${escHtml(m.video_codec)}${m.pix_fmt ? " / " + escHtml(m.pix_fmt) : ""}</span>`);
+        if (m.audio_codec) tags.push(`<span class="meta-tag">🔊 ${escHtml(m.audio_codec)}</span>`);
+        if (m.duration) tags.push(`<span class="meta-tag">⏱ ${fmtTime(m.duration)} (${Math.round(m.duration)}s)</span>`);
+        if (m.size_bytes) tags.push(`<span class="meta-tag">📦 ${fmtBytes(m.size_bytes)}</span>`);
+        if (m.bitrate) tags.push(`<span class="meta-tag">📶 ${Math.round(m.bitrate / 1000)} kbps</span>`);
+        tags.push(m.can_direct_play
+          ? '<span class="meta-tag ok">直通 206 ✓</span>'
+          : '<span class="meta-tag warn">需转码播放</span>');
+        if (STATE.lastPlay && typeof STATE.lastPlay.can_remux === "boolean") {
+          tags.push(STATE.lastPlay.can_remux
+            ? '<span class="meta-tag ok">支持无损 Remux ✓</span>'
+            : '<span class="meta-tag warn">不支持 Remux</span>');
+        }
+        if (STATE.savedProgress && STATE.savedProgress.position > 0) {
+          tags.push(`<span class="meta-tag ok">🔖 断点 ${fmtTime(STATE.savedProgress.position)}</span>`);
+        }
+        if (STATE.lastPlay && STATE.lastPlay.expires_at) {
+          tags.push(`<span class="meta-tag">🔑 令牌至 ${escHtml(STATE.lastPlay.expires_at.replace("T", " ").replace("Z", " UTC"))}</span>`);
+        }
+        strip.innerHTML = tags.join("");
+        strip.style.display = "flex";
+      } else {
+        strip.style.display = "none";
+      }
+
+      // Multi-codec status cards (h264, h265, remux)
+      const metaMap = {
+        h264: { title: "H.264 (AVC)", sub: "全端兼容 · cmaf/" },
+        h265: { title: "H.265 (HEVC)", sub: "省 ~35% 码率 · cmaf_h265/" },
+        remux: { title: "Remux (无损封装)", sub: "仅原画极速 · cmaf_remux/" },
+      };
+      cards.innerHTML = ["h264", "h265", "remux"].map((mode) => {
+        const st = STATE.streams[mode] || { mode, status: "none", progress: 0 };
+        const status = st.status || "none";
+        const pct = status === "ready" ? 100 : (st.progress || 0);
+        const clsCard = status === "ready" ? "is-ready" : (status === "running" || status === "queued" ? "is-running" : (status === "failed" ? "is-failed" : ""));
+        const clsPill = "st-" + (["ready", "running", "queued", "failed"].includes(status) ? status : "none");
+        const fillCls = status === "ready" ? "ready" : (status === "failed" ? "failed" : "");
+
+        let rendHtml = '<span class="muted" style="font-size:11.5px;">尚未生成</span>';
+        if (Array.isArray(st.renditions) && st.renditions.length > 0) {
+          rendHtml = st.renditions.map((r) =>
+            `<span class="rend-tag">${escHtml(r.label === "original" ? "原画 " + r.height + "p" : r.label)} · ${r.bitrate_kbps}k</span>`
+          ).join("");
+        } else if (Array.isArray(st.resolutions) && st.resolutions.length > 0) {
+          rendHtml = st.resolutions.map((r) => `<span class="rend-tag">${escHtml(r === "original" ? "原画" : r)}</span>`).join("");
+        }
+
+        const infoParts = [];
+        if (st.encoder) infoParts.push(escHtml(st.encoder));
+        if (st.derived_bytes > 0) infoParts.push(fmtBytes(st.derived_bytes));
+        if (st.encode_sec > 0) infoParts.push(st.encode_sec + "s");
+
+        const errHtml = st.error ? `<div style="font-size:11.5px; color:var(--red); word-break:break-all;">${escHtml(st.error)}</div>` : "";
+
+        const canPlayBtn = status === "ready"
+          ? `<button class="btn sm primary" onclick="playSpecificCodec('${mode}')">▶ 试播</button>`
+          : "";
+        const tcBtnLabel = status === "ready" ? "↻ 重转" : (status === "running" || status === "queued" ? "转码中..." : "⚡ 转码");
+        const tcDisabled = (status === "running" || status === "queued") ? "disabled" : "";
+        const delBtn = status !== "none"
+          ? `<button class="btn sm danger" onclick="deleteSpecificCodec('${mode}')">🗑 清理</button>`
+          : "";
+
+        return `
+          <div class="stream-card ${clsCard}">
+            <div class="sc-head">
+              <div>
+                <div class="sc-title">${metaMap[mode].title}</div>
+                <div class="muted mono" style="font-size:11px;">${metaMap[mode].sub}</div>
+              </div>
+              <span class="st-pill ${clsPill}">${escHtml(status)}${status === "running" ? " " + pct + "%" : ""}</span>
+            </div>
+            <div class="prog-track"><div class="prog-fill ${fillCls}" style="width:${pct}%"></div></div>
+            <div class="rend-tags">${rendHtml}</div>
+            ${infoParts.length ? `<div class="muted mono" style="font-size:11.5px;">${infoParts.join(" · ")}</div>` : ""}
+            ${errHtml}
+            <div class="sc-actions">
+              ${canPlayBtn}
+              <button class="btn sm" ${tcDisabled} onclick="quickTranscodeMode('${mode}')">${tcBtnLabel}</button>
+              ${delBtn}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // ---- Integrated Shaka + Native HLS + Direct Player ----
+    function showPlayerAlert(msg, isErr = false) {
+      const el = document.getElementById("pg-player-alert");
+      if (!msg) {
+        el.classList.remove("show", "err");
+        el.textContent = "";
+        return;
+      }
+      el.textContent = msg;
+      el.classList.add("show");
+      el.classList.toggle("err", !!isErr);
+    }
+
+    async function destroyShaka() {
+      if (STATE.shakaPlayer) {
+        try { await STATE.shakaPlayer.destroy(); } catch {}
+        STATE.shakaPlayer = null;
+      }
+      const v = document.getElementById("pg-video");
+      v.pause();
+      Array.from(v.querySelectorAll("track")).forEach((t) => t.remove());
+      v.removeAttribute("src");
+      v.load();
+    }
+
+    function attachSubtitlesAndPoster(playData) {
+      const v = document.getElementById("pg-video");
+      if (playData.thumb_url) {
+        v.poster = playData.thumb_url;
+      } else {
+        v.removeAttribute("poster");
+      }
+      Array.from(v.querySelectorAll("track")).forEach((t) => t.remove());
+      if (Array.isArray(playData.subtitles)) {
+        playData.subtitles.forEach((sub, idx) => {
+          const tr = document.createElement("track");
+          tr.kind = "subtitles";
+          tr.label = sub.title || sub.lang || ("字幕 " + (idx + 1));
+          tr.srclang = sub.lang || "und";
+          tr.src = sub.url;
+          if (idx === 0) tr.default = true;
+          v.appendChild(tr);
+        });
+      }
+    }
+
+    function renderSourceSwitcher(playData) {
+      const sw = document.getElementById("pg-source-switcher");
+      const ext = document.getElementById("pg-external-links");
+      sw.innerHTML = '<span class="bar-label">视频流切换:</span>';
+      ext.innerHTML = "";
+
+      const cur = STATE.activeSource || {};
+      if (playData.direct_url) {
+        const b = document.createElement("button");
+        b.className = "btn sm" + (cur.kind === "direct" ? " active" : "");
+        b.textContent = "原画直通 (206)";
+        b.onclick = () => loadDirectStream(playData);
+        sw.appendChild(b);
+      }
+
+      const streams = playData.streams || {};
+      for (const m of ["h264", "h265", "remux"]) {
+        const s = streams[m];
+        if (!s || s.status !== "ready") continue;
+        const labelRes = Array.isArray(s.resolutions) && s.resolutions.length
+          ? " (" + s.resolutions.map((r) => r === "original" ? "原画" : r).join("/") + ")"
+          : "";
+        const b = document.createElement("button");
+        b.className = "btn sm" + (cur.kind === "cmaf" && cur.codec === m ? " active" : "");
+        b.textContent = m.toUpperCase() + labelRes;
+        b.onclick = () => loadCmafStream(playData, m, "auto");
+        sw.appendChild(b);
+      }
+
+      // External links for active stream
+      const activeStream = (cur.kind === "cmaf" && cur.codec && streams[cur.codec]) ? streams[cur.codec] : null;
+      if (activeStream && activeStream.dash_url) {
+        if (CAPS.shakaOk && cur.proto !== "dash") {
+          const b = document.createElement("button");
+          b.className = "btn sm";
+          b.textContent = "切 DASH (Shaka)";
+          b.onclick = () => loadCmafStream(playData, cur.codec, "dash");
+          ext.appendChild(b);
+        }
+        if (activeStream.hls_url && cur.proto !== "hls") {
+          const b = document.createElement("button");
+          b.className = "btn sm";
+          b.textContent = "切 HLS";
+          b.onclick = () => loadCmafStream(playData, cur.codec, "hls");
+          ext.appendChild(b);
+        }
+        const aMpd = document.createElement("a");
+        aMpd.className = "btn sm";
+        aMpd.href = activeStream.dash_url;
+        aMpd.target = "_blank";
+        aMpd.textContent = "MPD ↗";
+        ext.appendChild(aMpd);
+      } else if (playData.dash_url) {
+        const aMpd = document.createElement("a");
+        aMpd.className = "btn sm";
+        aMpd.href = playData.dash_url;
+        aMpd.target = "_blank";
+        aMpd.textContent = "MPD ↗";
+        ext.appendChild(aMpd);
+      }
+      if (activeStream && activeStream.hls_url) {
+        const aHls = document.createElement("a");
+        aHls.className = "btn sm";
+        aHls.href = activeStream.hls_url;
+        aHls.target = "_blank";
+        aHls.textContent = "M3U8 ↗";
+        ext.appendChild(aHls);
+      }
+      if (playData.thumb_url) {
+        const aTh = document.createElement("a");
+        aTh.className = "btn sm";
+        aTh.href = playData.thumb_url;
+        aTh.target = "_blank";
+        aTh.textContent = "封面 ↗";
+        ext.appendChild(aTh);
+      }
+    }
+
+    function renderQualitySwitcher(streamMeta) {
+      const box = document.getElementById("pg-quality-switcher");
+      box.innerHTML = '<span class="bar-label">清晰度:</span>';
+      if (!STATE.shakaPlayer) {
+        const span = document.createElement("span");
+        span.className = "muted mono";
+        span.style.fontSize = "11.5px";
+        span.textContent = STATE.activeSource?.kind === "direct" ? "原画直通 (单档)" : "由原生播放器自适应";
+        box.appendChild(span);
+        return;
+      }
+
+      const rawTracks = STATE.shakaPlayer.getVariantTracks() || [];
+      if (rawTracks.length === 0) {
+        box.innerHTML += '<span class="muted" style="font-size:11.5px;">单轨道</span>';
+        return;
+      }
+
+      // Deduplicate by video height (keeping highest videoBandwidth per height)
+      const byH = new Map();
+      for (const tr of rawTracks) {
+        const h = tr.height || 0;
+        if (!byH.has(h) || (tr.bandwidth || 0) > (byH.get(h).bandwidth || 0)) {
+          byH.set(h, tr);
+        }
+      }
+      const tracks = Array.from(byH.values()).sort((a, b) => (b.height || 0) - (a.height || 0));
+      const abrEnabled = STATE.shakaPlayer.getConfiguration().abr.enabled;
+      const activeTrack = rawTracks.find((t) => t.active);
+
+      // Map height -> backend label ("original" vs "1080p")
+      const labelByH = {};
+      if (streamMeta && Array.isArray(streamMeta.renditions)) {
+        streamMeta.renditions.forEach((r) => { labelByH[r.height] = r.label; });
+      }
+
+      const autoBtn = document.createElement("button");
+      autoBtn.className = "btn sm" + (abrEnabled ? " active" : "");
+      autoBtn.textContent = abrEnabled && activeTrack?.height ? `⚡ 自动 ABR (${activeTrack.height}p)` : "⚡ 自动 ABR";
+      autoBtn.onclick = () => {
+        if (!STATE.shakaPlayer) return;
+        STATE.shakaPlayer.configure({ abr: { enabled: true } });
+        renderQualitySwitcher(streamMeta);
+      };
+      box.appendChild(autoBtn);
+
+      tracks.forEach((tr) => {
+        const b = document.createElement("button");
+        const isLocked = !abrEnabled && activeTrack && activeTrack.height === tr.height;
+        b.className = "btn sm" + (isLocked ? " active" : "");
+        const backendLbl = labelByH[tr.height];
+        const heightTag = backendLbl === "original" ? `原画 ${tr.height}p` : (tr.height ? `${tr.height}p` : "视频轨");
+        const kbps = tr.videoBandwidth ? Math.round(tr.videoBandwidth / 1000) : Math.round((tr.bandwidth || 0) / 1000);
+        b.textContent = kbps > 0 ? `${heightTag} · ${kbps}k` : heightTag;
+        b.onclick = () => {
+          if (!STATE.shakaPlayer) return;
+          STATE.shakaPlayer.configure({ abr: { enabled: false } });
+          STATE.shakaPlayer.selectVariantTrack(tr, /* clearBuffer= */ true);
+          renderQualitySwitcher(streamMeta);
+          updateTelemetry();
+        };
+        box.appendChild(b);
+      });
+    }
+
+    async function loadDirectStream(playData) {
+      showPlayerAlert("");
+      await destroyShaka();
+      STATE.activeSource = { kind: "direct", codec: "direct", proto: "direct" };
+      const v = document.getElementById("pg-video");
+      attachSubtitlesAndPoster(playData);
+      v.src = playData.direct_url;
+      document.getElementById("pg-active-badge").textContent = "Direct 206 · 原画直通";
+      renderSourceSwitcher(playData);
+      renderQualitySwitcher(null);
+      updateTelemetry();
+      v.play().catch(() => {});
+    }
+
+    async function loadCmafStream(playData, codec, preferProto = "auto") {
+      const stream = (playData.streams || {})[codec];
+      if (!stream || stream.status !== "ready") {
+        showPlayerAlert("该编码流尚未就绪，请先点击转码。", true);
+        return;
+      }
+      showPlayerAlert("");
+      await destroyShaka();
+      const v = document.getElementById("pg-video");
+      attachSubtitlesAndPoster(playData);
+
+      if (codec === "h265" && !CAPS.anyHevc) {
+        showPlayerAlert("当前浏览器未检测到 H.265/HEVC 硬解能力，如黑屏请改用 Safari / Chrome 107+（开启硬件加速），或切换到 H.264 流。", false);
+      }
+
+      // Prefer Shaka DASH for full multi-resolution manual switching & stats; fallback to Native HLS on Safari/errors
+      const useShakaDash = preferProto === "dash" || (preferProto === "auto" && CAPS.shakaOk && stream.dash_url && !(codec === "h265" && !CAPS.mseHevc && CAPS.nativeHls));
+      if (useShakaDash && CAPS.shakaOk && stream.dash_url) {
+        try {
+          shaka.polyfill.installAll();
+          const player = new shaka.Player();
+          await player.attach(v);
+          player.addEventListener("error", (ev) => {
+            const detail = ev.detail || {};
+            showPlayerAlert("Shaka 播放异常 (code " + detail.code + "): " + (detail.message || JSON.stringify(detail)), true);
+          });
+          player.addEventListener("adaptation", () => { renderQualitySwitcher(stream); updateTelemetry(); });
+          player.addEventListener("variantchanged", () => { renderQualitySwitcher(stream); updateTelemetry(); });
+          STATE.shakaPlayer = player;
+          STATE.activeSource = { kind: "cmaf", codec, proto: "dash" };
+          await player.load(stream.dash_url);
+          document.getElementById("pg-active-badge").textContent = `Shaka DASH · ${codec.toUpperCase()}`;
+          renderSourceSwitcher(playData);
+          renderQualitySwitcher(stream);
+          updateTelemetry();
+          v.play().catch(() => {});
+          return;
+        } catch (err) {
+          // Graceful fallback to native HLS if available
+          await destroyShaka();
+          if (stream.hls_url && v.canPlayType("application/vnd.apple.mpegurl")) {
+            showPlayerAlert("Shaka DASH 加载失败（" + err.message + "），已自动回退到原生 HLS 播放。", false);
+          } else {
+            showPlayerAlert("Shaka DASH 加载失败: " + (err.message || err.code || err) + (codec === "h265" ? "（请确认当前浏览器支持 H.265/HEVC 解码，或切至 H.264）" : ""), true);
+            STATE.activeSource = { kind: "cmaf", codec, proto: "dash" };
+            renderSourceSwitcher(playData);
+            renderQualitySwitcher(stream);
+            return;
+          }
+        }
+      }
+
+      // HLS path (Native Safari HLS or Shaka HLS)
+      if (stream.hls_url) {
+        if (v.canPlayType("application/vnd.apple.mpegurl")) {
+          STATE.activeSource = { kind: "cmaf", codec, proto: "hls" };
+          v.src = stream.hls_url;
+          document.getElementById("pg-active-badge").textContent = `Native HLS · ${codec.toUpperCase()}`;
+          renderSourceSwitcher(playData);
+          renderQualitySwitcher(stream);
+          updateTelemetry();
+          v.play().catch(() => {});
+          return;
+        }
+        if (CAPS.shakaOk) {
+          try {
+            shaka.polyfill.installAll();
+            const player = new shaka.Player();
+            await player.attach(v);
+            STATE.shakaPlayer = player;
+            STATE.activeSource = { kind: "cmaf", codec, proto: "hls" };
+            await player.load(stream.hls_url);
+            document.getElementById("pg-active-badge").textContent = `Shaka HLS · ${codec.toUpperCase()}`;
+            renderSourceSwitcher(playData);
+            renderQualitySwitcher(stream);
+            updateTelemetry();
+            v.play().catch(() => {});
+            return;
+          } catch (err) {
+            showPlayerAlert("HLS 播放失败: " + (err.message || err), true);
+          }
+        }
+      }
+      showPlayerAlert("当前浏览器不支持直接播放此 CMAF 流，可点击右上角 MPD/M3U8 链接检查清单。", true);
+    }
+
+    function updateTelemetry() {
+      const v = document.getElementById("pg-video");
+      const cur = STATE.activeSource;
+      document.getElementById("st-engine").textContent = !cur ? "-" :
+        (cur.proto === "direct" ? "Direct 206" : (STATE.shakaPlayer ? ("Shaka " + cur.proto.toUpperCase()) : "Native HLS"));
+
+      let codecText = cur?.codec ? cur.codec.toUpperCase() : "-";
+      let brText = "-";
+      if (STATE.shakaPlayer) {
+        const active = (STATE.shakaPlayer.getVariantTracks() || []).find((t) => t.active);
+        if (active) {
+          if (active.videoCodec) codecText = `${cur.codec.toUpperCase()} (${active.videoCodec})`;
+          const kbps = active.videoBandwidth ? Math.round(active.videoBandwidth / 1000) : Math.round((active.bandwidth || 0) / 1000);
+          if (kbps > 0) brText = kbps + " kbps";
+        }
+      } else if (STATE.lastMedia && cur?.kind === "direct") {
+        codecText = STATE.lastMedia.video_codec || "source";
+        if (STATE.lastMedia.bitrate > 0) brText = Math.round(STATE.lastMedia.bitrate / 1000) + " kbps";
+      }
+      document.getElementById("st-codec").textContent = codecText;
+      document.getElementById("st-br").textContent = brText;
+      document.getElementById("st-res").textContent = (v.videoWidth && v.videoHeight) ? `${v.videoWidth}×${v.videoHeight}` : "-";
+
+      let bufAhead = 0;
+      try {
+        for (let i = 0; i < v.buffered.length; i++) {
+          if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) >= v.currentTime) {
+            bufAhead = Math.max(0, v.buffered.end(i) - v.currentTime);
+            break;
+          }
+        }
+      } catch {}
+      document.getElementById("st-buf").textContent = bufAhead.toFixed(1) + "s";
+      document.getElementById("st-time").textContent = `${fmtTime(v.currentTime)} / ${fmtTime(v.duration || STATE.lastMedia?.duration || 0)}`;
+    }
+
+    (function bindVideoEvents() {
+      const v = document.getElementById("pg-video");
+      ["loadedmetadata", "resize", "timeupdate", "playing", "pause", "progress"].forEach((ev) => {
+        v.addEventListener(ev, updateTelemetry);
+      });
+      STATE.statsTimer = setInterval(() => {
+        if (document.getElementById("pg-preview").classList.contains("show")) updateTelemetry();
+      }, 1000);
+    })();
+
+    function seekToSavedProgress() {
+      const v = document.getElementById("pg-video");
+      if (STATE.savedProgress && STATE.savedProgress.position > 0) {
+        v.currentTime = STATE.savedProgress.position;
+        v.play().catch(() => {});
+      }
+    }
+
+    function updateResumeButton() {
+      const btn = document.getElementById("btn-resume-pos");
+      if (STATE.savedProgress && STATE.savedProgress.position > 0) {
+        btn.style.display = "inline-flex";
+        btn.textContent = "⏩ 从断点续播 (" + fmtTime(STATE.savedProgress.position) + ")";
+      } else {
+        btn.style.display = "none";
+      }
+    }
+
+    function syncTargetReset(bucket, key) {
+      const target = (bucket || "") + "/" + (key || "");
+      if (STATE.lastTarget && STATE.lastTarget !== target) {
+        stopPolling();
+        STATE.lastPlay = null;
+        STATE.lastMedia = null;
+        STATE.streams = {};
+        STATE.savedProgress = null;
+        STATE.activeSource = null;
+        destroyShaka();
+        document.getElementById("pg-preview").classList.remove("show");
+        renderDashboard();
+        updateResumeButton();
+      }
+      STATE.lastTarget = target;
+    }
+
+    // ---- Endpoint Handlers ----
+    async function runHealth() {
+      stopPolling();
+      await callApi("GET", "/api/health", null, false);
+      refreshHealthPill();
+    }
+
+    async function runPlay(autoSelectOnly = false, overrideCodec = "") {
       const inp = getInputs();
-      const body = { bucket: inp.bucket, object_key: inp.key, prefer: inp.prefer, viewer_id: inp.viewer };
-      if (inp.codec) body.codec = inp.codec;
+      syncTargetReset(inp.bucket, inp.key);
+      const body = {
+        bucket: inp.bucket,
+        object_key: inp.key,
+        prefer: inp.prefer,
+        viewer_id: inp.viewer,
+      };
+      const wantCodec = overrideCodec || inp.codec;
+      if (wantCodec) body.codec = wantCodec;
+      if (inp.ttlSec >= 60 && inp.ttlSec <= 86400) body.ttl_sec = inp.ttlSec;
+
       const r = await callApi("POST", "/api/play", body);
       const box = document.getElementById("pg-preview");
-      const v = document.getElementById("pg-video");
-      const links = document.getElementById("pg-preview-links");
-      if (r && r.ok && r.data && (r.data.direct_url || r.data.hls_url || r.data.dash_url)) {
-        box.style.display = "block";
-        links.innerHTML = "";
-        if (r.data.direct_url) {
-          const b = document.createElement("button");
-          b.className = "btn primary";
-          b.textContent = "试播 direct_url (206)";
-          b.onclick = () => { v.src = r.data.direct_url; v.play().catch(() => {}); };
-          links.appendChild(b);
-        }
-        if (r.data.hls_url) {
-          const b = document.createElement("button");
-          b.className = "btn";
-          b.textContent = "试播 hls_url (Safari)";
-          b.onclick = () => { v.src = r.data.hls_url; v.play().catch(() => {}); };
-          links.appendChild(b);
-        }
-        if (r.data.dash_url) {
-          const a = document.createElement("a");
-          a.className = "btn";
-          a.href = r.data.dash_url;
-          a.target = "_blank";
-          a.textContent = "查看 manifest.mpd ↗";
-          links.appendChild(a);
-        }
-        if (r.data.thumb_url) {
-          const a = document.createElement("a");
-          a.className = "btn";
-          a.href = r.data.thumb_url;
-          a.target = "_blank";
-          a.textContent = "查看封面 ↗";
-          links.appendChild(a);
-        }
-        document.getElementById("pg-preview-title").textContent =
-          "决策结果: mode = " + r.data.mode + (r.data.active_codec ? " (" + r.data.active_codec.toUpperCase() + ")" : "");
-        if (r.data.mode === "direct" && r.data.direct_url) {
-          v.src = r.data.direct_url;
-        } else if (r.data.hls_url && v.canPlayType("application/vnd.apple.mpegurl")) {
-          v.src = r.data.hls_url;
-        }
-      } else {
-        box.style.display = "none";
+      if (!r || !r.ok || !r.data) {
+        return;
       }
+
+      STATE.lastPlay = r.data;
+      STATE.lastMedia = r.data.media || null;
+      STATE.savedProgress = r.data.progress || null;
+      // Merge media.streams (includes running/queued/failed) + ready signed streams (includes dash_url/hls_url)
+      STATE.streams = {};
+      if (r.data.media && r.data.media.streams) mergeStreams(r.data.media.streams);
+      if (r.data.streams) mergeStreams(r.data.streams);
+      renderDashboard();
+      updateResumeButton();
+
+      // If any stream is currently running/queued, resume auto-polling smoothly
+      const runningMode = Object.keys(STATE.streams).find((k) => STATE.streams[k].status === "running" || STATE.streams[k].status === "queued");
+      if (runningMode && !STATE.pollTimer) {
+        startPolling(runningMode);
+      }
+
+      const hasPlayable = !!(r.data.direct_url || Object.keys(r.data.streams || {}).length > 0);
+      if (!hasPlayable) {
+        box.classList.remove("show");
+        return;
+      }
+
+      box.classList.add("show");
+      document.getElementById("pg-preview-title").textContent =
+        "决策结果: mode = " + r.data.mode + (r.data.active_codec ? " (" + r.data.active_codec.toUpperCase() + ")" : "");
+
+      // Decide what to load in the player
+      if (r.data.mode === "cmaf" && r.data.active_codec && r.data.streams && r.data.streams[r.data.active_codec]) {
+        await loadCmafStream(r.data, r.data.active_codec, "auto");
+      } else if (overrideCodec && r.data.streams && r.data.streams[overrideCodec]) {
+        await loadCmafStream(r.data, overrideCodec, "auto");
+      } else if (r.data.mode === "direct" && r.data.direct_url) {
+        await loadDirectStream(r.data);
+      } else if (r.data.active_codec && r.data.streams && r.data.streams[r.data.active_codec]) {
+        await loadCmafStream(r.data, r.data.active_codec, "auto");
+      } else if (r.data.direct_url && !autoSelectOnly) {
+        await loadDirectStream(r.data);
+      } else {
+        renderSourceSwitcher(r.data);
+      }
+    }
+
+    async function playSpecificCodec(codec) {
+      if (STATE.lastPlay && STATE.lastPlay.streams && STATE.lastPlay.streams[codec] && STATE.lastPlay.streams[codec].dash_url) {
+        document.getElementById("pg-preview").classList.add("show");
+        await loadCmafStream(STATE.lastPlay, codec, "auto");
+      } else {
+        document.getElementById("pg-prefer").value = "cmaf";
+        document.getElementById("pg-codec").value = codec;
+        await runPlay(false, codec);
+      }
+    }
+
+    async function quickTranscodeMode(mode) {
+      document.getElementById("pg-mode").value = mode;
+      syncResControls();
+      const force = STATE.streams[mode]?.status === "ready";
+      await runTranscode(force);
     }
 
     async function runTranscode(force) {
       const inp = getInputs();
+      syncTargetReset(inp.bucket, inp.key);
       const body = { bucket: inp.bucket, object_key: inp.key, mode: inp.mode, force };
       if (inp.mode !== "remux" && inp.resolutions.length > 0) {
         body.resolutions = inp.resolutions;
       }
-      await callApi("POST", "/api/transcode", body);
+      const r = await callApi("POST", "/api/transcode", body);
+      if (r && r.ok && r.data) {
+        const m = r.data.mode || inp.mode;
+        STATE.streams[m] = Object.assign({}, STATE.streams[m] || {}, {
+          mode: m,
+          status: r.data.status || "queued",
+          progress: r.data.progress || 0,
+          encoder: r.data.encoder || STATE.streams[m]?.encoder || "",
+          resolutions: r.data.resolved_resolutions || STATE.streams[m]?.resolutions,
+          renditions: r.data.renditions || STATE.streams[m]?.renditions,
+          derived_bytes: r.data.derived_bytes ?? 0,
+          encode_sec: r.data.encode_sec ?? 0,
+          error: "",
+        });
+        renderDashboard();
+        if (r.status === 202 || r.data.status === "queued" || r.data.status === "running") {
+          startPolling(m);
+        }
+      }
     }
 
     async function runStatus() {
       const inp = getInputs();
+      syncTargetReset(inp.bucket, inp.key);
       const body = { bucket: inp.bucket, object_key: inp.key };
       if (inp.codec) body.mode = inp.codec;
-      await callApi("POST", "/api/transcode/status", body);
+      const r = await callApi("POST", "/api/transcode/status", body);
+      if (r && r.ok && r.data) {
+        mergeStreams(r.data.streams || {});
+        renderDashboard();
+        const activeMode = Object.keys(STATE.streams).find((k) => STATE.streams[k].status === "queued" || STATE.streams[k].status === "running");
+        if (activeMode && !STATE.pollTimer) {
+          startPolling(inp.codec || activeMode);
+        }
+      }
+    }
+
+    async function runSaveProgress() {
+      const inp = getInputs();
+      const v = document.getElementById("pg-video");
+      const pos = inp.manualPos !== null && Number.isFinite(inp.manualPos)
+        ? inp.manualPos
+        : Number((v.currentTime || 0).toFixed(2));
+      const dur = Number(((Number.isFinite(v.duration) && v.duration > 0 ? v.duration : STATE.lastMedia?.duration) || 0).toFixed(2));
+      const body = {
+        bucket: inp.bucket,
+        object_key: inp.key,
+        viewer_id: inp.viewer || "default",
+        position: pos,
+        duration: dur,
+      };
+      const r = await callApi("POST", "/api/progress", body);
+      if (r && r.ok) {
+        STATE.savedProgress = { viewer_id: body.viewer_id, position: pos, duration: dur };
+        renderDashboard();
+        updateResumeButton();
+      }
+    }
+
+    async function deleteSpecificCodec(codec) {
+      document.getElementById("pg-del-mode").value = codec;
+      await runDelete();
     }
 
     async function runDelete() {
       const inp = getInputs();
-      const scope = inp.codec || "all";
-      if (!confirm("确认清理 " + inp.bucket + " 中 " + inp.key + " 的派生缓存（范围: " + scope + "）？")) return;
-      await callApi("DELETE", "/api/derived", {
-        bucket: inp.bucket,
-        object_key: inp.key,
-        mode: scope,
-      });
+      const scope = inp.delMode || "all";
+      const label = scope === "all" ? "全部编码产物与索引" : ("仅 " + scope.toUpperCase() + " 编码产物");
+      if (!confirm(`确认清理 ${inp.bucket}/${inp.key || inp.etag} 的派生缓存（${label}）？`)) return;
+      stopPolling();
+      const body = { bucket: inp.bucket, mode: scope };
+      if (inp.key) body.object_key = inp.key;
+      if (inp.etag) body.etag = inp.etag;
+      const r = await callApi("DELETE", "/api/derived", body);
+      if (r && r.ok) {
+        if (scope === "all") {
+          STATE.streams = {};
+          STATE.lastPlay = null;
+          STATE.lastMedia = null;
+          STATE.savedProgress = null;
+          await destroyShaka();
+          document.getElementById("pg-preview").classList.remove("show");
+        } else {
+          delete STATE.streams[scope];
+          if (STATE.lastPlay && STATE.lastPlay.streams) delete STATE.lastPlay.streams[scope];
+          if (STATE.activeSource && STATE.activeSource.codec === scope) {
+            await destroyShaka();
+            STATE.activeSource = null;
+          }
+          if (STATE.lastPlay) renderSourceSwitcher(STATE.lastPlay);
+        }
+        renderDashboard();
+      }
     }
   </script>
 </body>

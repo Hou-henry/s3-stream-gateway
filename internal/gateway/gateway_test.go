@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"crypto/sha256"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -194,5 +197,25 @@ func TestScrubPresignedURLs(t *testing.T) {
 	got := scrubPresignedURLs(raw)
 	if got == raw || got != `ffmpeg failed on http://10.19.1.93:8333/b/a.mp4?<redacted> exit 1` {
 		t.Fatalf("unexpected scrubbed output: %q", got)
+	}
+}
+
+func TestDocsAndShakaAssets(t *testing.T) {
+	srv := NewServer(&Config{}, nil, nil, nil, nil)
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/docs", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/docs/shaka-player.compiled.js") {
+		t.Fatalf("GET /docs unexpected status=%d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	recJS := httptest.NewRecorder()
+	h.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/docs/shaka-player.compiled.js", nil))
+	if recJS.Code != http.StatusOK || recJS.Body.Len() < 100_000 {
+		t.Fatalf("GET /docs/shaka-player.compiled.js unexpected status=%d len=%d", recJS.Code, recJS.Body.Len())
+	}
+	if ct := recJS.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Fatalf("unexpected Content-Type for shaka js: %q", ct)
 	}
 }

@@ -9,6 +9,9 @@ import (
 //go:embed docs.html
 var docsHTML []byte
 
+//go:embed assets/shaka-player.compiled.js
+var shakaPlayerJS []byte
+
 func (s *Server) handleOpenAPIJSON(w http.ResponseWriter, r *http.Request) {
 	base := s.baseURL(r)
 	spec := map[string]any{
@@ -171,4 +174,10 @@ func (s *Server) handleDocsHTML(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(docsHTML)
+}
+
+func (s *Server) handleShakaJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(shakaPlayerJS)
 }

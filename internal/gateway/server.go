@@ -51,6 +51,7 @@ func (s *Server) Handler() http.Handler {
 		http.Redirect(w, r, "/docs", http.StatusFound)
 	})
 	mux.HandleFunc("GET /docs", s.handleDocsHTML)
+	mux.HandleFunc("GET /docs/shaka-player.compiled.js", s.handleShakaJS)
 	mux.HandleFunc("GET /openapi.json", s.handleOpenAPIJSON)
 
 	// Public health endpoint
