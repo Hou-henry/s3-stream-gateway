@@ -61,6 +61,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin
 
 ## 核心 API 与文档
 
+- **技术白皮书与 S3 嫁接指南**：[docs/TECHNICAL-OVERVIEW.md](docs/TECHNICAL-OVERVIEW.md)
 - **架构图与详细说明**：[docs/architecture.html](docs/architecture.html) · [docs/PRD-seaweedfs-multitenant-integration.md](docs/PRD-seaweedfs-multitenant-integration.md)
 - **在线文档与调试台**：`http://<gateway-host>:8090/docs` · `http://<gateway-host>:8090/openapi.json`
 - **健康检查探针**：API 节点 `GET /api/health`（含 `role`、`db_backend`、`db_ok`、`queue`）；Worker 节点 `GET http://<worker-host>:8095/healthz`（含 `active_jobs`、`draining`、`encoders`）。
