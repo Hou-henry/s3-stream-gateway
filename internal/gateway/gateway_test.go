@@ -501,6 +501,44 @@ func TestTokenLengthLimitAndVersionPrefix(t *testing.T) {
 	if _, err := codec.Open(oversized); err != ErrInvalidToken {
 		t.Fatalf("expected ErrInvalidToken for oversized token, got %v", err)
 	}
+
+	// Rolling-upgrade compat: v3.1 node with v1 signing emits v1 tokens readable by v3.0 & v3.1,
+	// while v3.1 node with v2 signing reads BOTH v1 (in-flight v3.0) and v2 tokens (and maintains domain separation).
+	secret := strings.Repeat("s", 64)
+	v2Key := deriveMasterKey(secret)
+	v1Key := sha256.Sum256([]byte(secret))
+	phase1Codec, err := NewTokenCodecWithCompat(v2Key, v1Key, "v1")
+	if err != nil {
+		t.Fatalf("phase1Codec: %v", err)
+	}
+	phase2Codec, err := NewTokenCodecWithCompat(v2Key, v1Key, "v2")
+	if err != nil {
+		t.Fatalf("phase2Codec: %v", err)
+	}
+	v1Tok, err := phase1Codec.Seal(PlayTokenPayload{
+		AK: "AK_OLD", SK: "SK_OLD", Bucket: "b1", ETag: "e1", Exp: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil || strings.HasPrefix(v1Tok, "v2.") {
+		t.Fatalf("expected unprefixed v1 token in Phase 1, got %q err=%v", v1Tok, err)
+	}
+	if p, err := phase2Codec.Open(v1Tok); err != nil || p.AK != "AK_OLD" {
+		t.Fatalf("phase2 (v3.1) must still open in-flight v1 play token: p=%+v err=%v", p, err)
+	}
+	if _, err := phase2Codec.OpenJobCred(v1Tok); err != ErrInvalidToken {
+		t.Fatalf("v1 play token must NOT open as job cred, got %v", err)
+	}
+	v1Cred, err := phase1Codec.SealJobCred(JobCredPayload{
+		AK: "AK_W", SK: "SK_W", Bucket: "b1", Exp: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil || strings.HasPrefix(v1Cred, "v2.") {
+		t.Fatalf("expected unprefixed v1 job cred in Phase 1, got %q err=%v", v1Cred, err)
+	}
+	if c, err := phase2Codec.OpenJobCred(v1Cred); err != nil || c.AK != "AK_W" {
+		t.Fatalf("phase2 (v3.1) worker must still open in-flight v1 job cred: c=%+v err=%v", c, err)
+	}
+	if _, err := phase2Codec.Open(v1Cred); err != ErrInvalidToken {
+		t.Fatalf("v1 job cred must NOT open as play token, got %v", err)
+	}
 }
 
 func TestHTTPDataPlaneSecurityHeadersHEADAndRange(t *testing.T) {

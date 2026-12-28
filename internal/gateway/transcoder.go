@@ -115,7 +115,7 @@ func (t *Transcoder) WorkerHealthHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":                status,
 			"service":               "s3-stream-gateway",
-			"version":               "3.0",
+			"version":               "3.1",
 			"role":                  t.cfg.Role,
 			"node_id":               t.cfg.NodeID,
 			"db_backend":            t.db.Backend(),

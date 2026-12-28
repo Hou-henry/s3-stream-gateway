@@ -46,6 +46,8 @@ type Config struct {
 	HealthExposeDetails  bool
 	CORSAllowedOrigins   []string
 	PlayTokenKey         [32]byte
+	LegacyTokenKey       [32]byte
+	TokenSignVersion     string // "v2" (default, HKDF) or "v1" (rolling-upgrade Phase 1 compat with v3.0 peers)
 	HasExplicitTokenKey  bool
 }
 
@@ -137,9 +139,13 @@ func LoadConfig(roleOverride string) (*Config, error) {
 	if envSecret != "" && len(envSecret) < minExplicitSecretLen {
 		return nil, fmt.Errorf("PLAY_TOKEN_SECRET is too short (%d chars); must be at least %d random characters (e.g. openssl rand -hex 32)", len(envSecret), minExplicitSecretLen)
 	}
-	key, err := loadOrGenerateTokenKey(dataDir, envSecret)
+	key, legacyKey, err := loadOrGenerateTokenKey(dataDir, envSecret)
 	if err != nil {
 		return nil, err
+	}
+	signVer := strings.ToLower(strings.TrimSpace(getEnv("TOKEN_SIGN_VERSION", "v2")))
+	if signVer != "v1" && signVer != "v2" {
+		return nil, fmt.Errorf("invalid TOKEN_SIGN_VERSION %q: must be v1 or v2", signVer)
 	}
 
 	corsRaw := getEnv("CORS_ALLOWED_ORIGINS", "*")
@@ -192,6 +198,8 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		HealthExposeDetails:  getEnvBool("HEALTH_EXPOSE_DETAILS", false),
 		CORSAllowedOrigins:   corsOrigins,
 		PlayTokenKey:         key,
+		LegacyTokenKey:       legacyKey,
+		TokenSignVersion:     signVer,
 		HasExplicitTokenKey:  envSecret != "",
 	}, nil
 }
@@ -238,25 +246,25 @@ func deriveMasterKey(secret string) [32]byte {
 	return hkdfSHA25632([]byte(secret), []byte("s3-stream-gateway-salt-v2"), []byte("s3gw-master-key-v2"))
 }
 
-func loadOrGenerateTokenKey(dataDir, envSecret string) ([32]byte, error) {
+func loadOrGenerateTokenKey(dataDir, envSecret string) ([32]byte, [32]byte, error) {
 	if envSecret != "" {
-		return deriveMasterKey(envSecret), nil
+		return deriveMasterKey(envSecret), sha256.Sum256([]byte(envSecret)), nil
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return [32]byte{}, fmt.Errorf("create data dir: %w", err)
+		return [32]byte{}, [32]byte{}, fmt.Errorf("create data dir: %w", err)
 	}
 	secretFile := filepath.Join(dataDir, ".play_token_secret")
 	if raw, err := os.ReadFile(secretFile); err == nil {
 		s := strings.TrimSpace(string(raw))
 		if len(s) >= minExplicitSecretLen {
-			return deriveMasterKey(s), nil
+			return deriveMasterKey(s), sha256.Sum256([]byte(s)), nil
 		}
-		return [32]byte{}, fmt.Errorf("existing %s is corrupt or shorter than %d chars; remove it or set PLAY_TOKEN_SECRET", secretFile, minExplicitSecretLen)
+		return [32]byte{}, [32]byte{}, fmt.Errorf("existing %s is corrupt or shorter than %d chars; remove it or set PLAY_TOKEN_SECRET", secretFile, minExplicitSecretLen)
 	}
 
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
-		return [32]byte{}, fmt.Errorf("generate play token secret: %w", err)
+		return [32]byte{}, [32]byte{}, fmt.Errorf("generate play token secret: %w", err)
 	}
 	hexKey := hex.EncodeToString(buf)
 
@@ -267,19 +275,19 @@ func loadOrGenerateTokenKey(dataDir, envSecret string) ([32]byte, error) {
 		cerr := f.Close()
 		if werr != nil || cerr != nil {
 			_ = os.Remove(secretFile)
-			return [32]byte{}, fmt.Errorf("write %s: %v", secretFile, werr)
+			return [32]byte{}, [32]byte{}, fmt.Errorf("write %s: %v", secretFile, werr)
 		}
-		return deriveMasterKey(hexKey), nil
+		return deriveMasterKey(hexKey), sha256.Sum256([]byte(hexKey)), nil
 	}
 	if os.IsExist(err) {
 		if raw, rerr := os.ReadFile(secretFile); rerr == nil {
 			s := strings.TrimSpace(string(raw))
 			if len(s) >= minExplicitSecretLen {
-				return deriveMasterKey(s), nil
+				return deriveMasterKey(s), sha256.Sum256([]byte(s)), nil
 			}
 		}
 	}
-	return deriveMasterKey(hexKey), nil
+	return deriveMasterKey(hexKey), sha256.Sum256([]byte(hexKey)), nil
 }
 
 func loadDotEnv(path string) {
