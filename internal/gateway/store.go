@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 
@@ -118,11 +117,12 @@ type Store interface {
 
 	EnqueueJob(ctx context.Context, job *TranscodeJobRecord) (enqueued bool, existing *TranscodeJobRecord, err error)
 	ClaimNextJob(ctx context.Context, workerID string, lease time.Duration) (*TranscodeJobRecord, error)
-	HeartbeatJob(ctx context.Context, jobID, workerID string, lease time.Duration, progress int, encodeSec float64, encoder string) (stillOwned bool, err error)
-	CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) (completed bool, err error)
-	FailJob(ctx context.Context, jobID, workerID, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (requeued bool, err error)
+	HeartbeatJob(ctx context.Context, jobID, workerID string, attempt int, lease time.Duration, progress int, encodeSec float64, encoder string) (stillOwned bool, err error)
+	CompleteJob(ctx context.Context, jobID, workerID string, attempt int, encoder string, derivedBytes int64, encodeSec float64) (completed bool, err error)
+	FailJob(ctx context.Context, jobID, workerID string, attempt int, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (requeued bool, err error)
 	ReclaimExpiredJobs(ctx context.Context) (requeued int, failed int, err error)
 	CancelActiveJobs(ctx context.Context, bucket, etag, mode string) error
+	CountActiveJobsByBucket(ctx context.Context, bucket string) (int, error)
 	QueueStats(ctx context.Context) (JobQueueStats, error)
 }
 
@@ -241,11 +241,4 @@ func isUniqueViolation(err error) bool {
 	return strings.Contains(s, "unique constraint") ||
 		strings.Contains(s, "duplicate key value") ||
 		strings.Contains(s, "sqlstate 23505")
-}
-
-func fmtErrMsg(err error) string {
-	if err == nil {
-		return ""
-	}
-	return fmt.Sprintf("%v", err)
 }

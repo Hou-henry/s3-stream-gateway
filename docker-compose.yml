@@ -1,11 +1,11 @@
 services:
-  # 共享 PostgreSQL（生产环境建议指向外部高可用 PG 集群）
+  # 共享 PostgreSQL（生产环境建议指向外部启用 TLS 的高可用 PG 集群）
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-vod}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-in-production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-vod}
     volumes:
       - pg_data:/var/lib/postgresql/data
@@ -15,7 +15,7 @@ services:
       timeout: 3s
       retries: 10
 
-  # 无状态 API 网关（可按需水平扩展 replicas，前置 LB 探活 /api/health）
+  # 无状态 API 网关（前置 HTTPS LB 探活 /api/health，并对 /api/p/ 禁用访问日志）
   gateway-api:
     build: .
     restart: unless-stopped
@@ -28,12 +28,14 @@ services:
     environment:
       GATEWAY_ROLE: api
       LISTEN_ADDR: ":8090"
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-vod}:${POSTGRES_PASSWORD:-change-me-in-production}@postgres:5432/${POSTGRES_DB:-vod}?sslmode=disable}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-vod}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vod}?sslmode=disable}
       PLAY_TOKEN_SECRET: ${PLAY_TOKEN_SECRET:?set PLAY_TOKEN_SECRET (>=32 random chars) in .env}
-      S3_ENDPOINTS: ${S3_ENDPOINTS:-http://host.docker.internal:8333}
-      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:8333}
+      PLAY_TOKEN_SECRETS: ${PLAY_TOKEN_SECRETS:-}
+      S3_ENDPOINTS: ${S3_ENDPOINTS:?set S3_ENDPOINTS in .env}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
       S3_USE_PATH_STYLE: ${S3_USE_PATH_STYLE:-true}
-      DOCS_ENABLED: ${DOCS_ENABLED:-true}
+      DOCS_ENABLED: ${DOCS_ENABLED:-false}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
       HEALTH_EXPOSE_DETAILS: ${HEALTH_EXPOSE_DETAILS:-false}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-*}
     healthcheck:
@@ -47,7 +49,7 @@ services:
           cpus: "2.0"
           memory: 1G
 
-  # 弹性转码 Worker（可跨物理机横向扩展，SIGTERM 优雅排空跑完当前任务再退）
+  # 弹性转码 Worker（监控端口仅绑定宿主机 127.0.0.1，不暴露公网）
   gateway-worker:
     build: .
     restart: unless-stopped
@@ -57,17 +59,18 @@ services:
     command: ["--role=worker"]
     stop_grace_period: 30m
     ports:
-      - "8095:8095"
+      - "127.0.0.1:8095:8095"
     tmpfs:
-      - /tmp/s3cmaf:rw,size=2g
+      - /tmp/s3cmaf:rw,size=1g
     environment:
       GATEWAY_ROLE: worker
       WORKER_HEALTH_ADDR: ":8095"
       TRANSCODE_TMP_DIR: /tmp/s3cmaf
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-vod}:${POSTGRES_PASSWORD:-change-me-in-production}@postgres:5432/${POSTGRES_DB:-vod}?sslmode=disable}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-vod}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vod}?sslmode=disable}
       PLAY_TOKEN_SECRET: ${PLAY_TOKEN_SECRET:?set PLAY_TOKEN_SECRET (>=32 random chars) in .env}
-      S3_ENDPOINTS: ${S3_ENDPOINTS:-http://host.docker.internal:8333}
-      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:8333}
+      PLAY_TOKEN_SECRETS: ${PLAY_TOKEN_SECRETS:-}
+      S3_ENDPOINTS: ${S3_ENDPOINTS:?set S3_ENDPOINTS in .env}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
       S3_USE_PATH_STYLE: ${S3_USE_PATH_STYLE:-true}
       TRANSCODE_CONCURRENCY: ${TRANSCODE_CONCURRENCY:-1}
       FFMPEG_THREADS: ${FFMPEG_THREADS:-2}

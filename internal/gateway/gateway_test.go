@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"s3-stream-gateway/internal/probe"
 )
 
 func TestTokenCodecRoundTripAndTamper(t *testing.T) {
@@ -298,6 +300,12 @@ func TestConfigRedactedDSNAndRoleValidation(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
 	t.Setenv("PG_DSN", "")
 	t.Setenv("PLAY_TOKEN_SECRET", "")
+	t.Setenv("PLAY_TOKEN_SECRETS", "")
+	t.Setenv("S3_ENDPOINTS", "")
+	if _, err := LoadConfig("api"); err == nil {
+		t.Fatalf("expected error when role=api without S3_ENDPOINTS/DATABASE_URL")
+	}
+	t.Setenv("S3_ENDPOINTS", "http://127.0.0.1:8333")
 	if _, err := LoadConfig("api"); err == nil {
 		t.Fatalf("expected error when role=api without DATABASE_URL")
 	}
@@ -408,20 +416,23 @@ func runStoreQueueContract(t *testing.T, st Store, bucket string) {
 		t.Fatalf("duplicate EnqueueJob should dedupe to %s: enq=%v got=%+v err=%v", j1.ID, enq2, j2, err)
 	}
 
-	// 2. Claim by worker-A & verify heartbeat fencing
+	// 2. Claim by worker-A & verify heartbeat fencing (by worker_id AND attempt)
 	claimed, err := st.ClaimNextJob(ctx, "worker-A", 10*time.Second)
 	if err != nil || claimed == nil || claimed.ID != j1.ID || claimed.Attempt != 1 {
 		t.Fatalf("ClaimNextJob mismatch: got=%+v err=%v", claimed, err)
 	}
-	if owned, err := st.HeartbeatJob(ctx, j1.ID, "worker-A", 10*time.Second, 35, 12.5, "libx265"); err != nil || !owned {
+	if owned, err := st.HeartbeatJob(ctx, j1.ID, "worker-A", claimed.Attempt, 10*time.Second, 35, 12.5, "libx265"); err != nil || !owned {
 		t.Fatalf("HeartbeatJob by owner failed: owned=%v err=%v", owned, err)
 	}
-	if owned, err := st.HeartbeatJob(ctx, j1.ID, "worker-B", 10*time.Second, 50, 15.0, "libx265"); err != nil || owned {
+	if owned, err := st.HeartbeatJob(ctx, j1.ID, "worker-B", claimed.Attempt, 10*time.Second, 50, 15.0, "libx265"); err != nil || owned {
 		t.Fatalf("HeartbeatJob by non-owner should fail fencing: owned=%v err=%v", owned, err)
+	}
+	if owned, err := st.HeartbeatJob(ctx, j1.ID, "worker-A", claimed.Attempt+1, 10*time.Second, 50, 15.0, "libx265"); err != nil || owned {
+		t.Fatalf("HeartbeatJob with wrong attempt should fail fencing: owned=%v err=%v", owned, err)
 	}
 
 	// 3. Simulate transient failure -> retry requeue -> worker-B claims attempt 2 -> complete & wipe cred
-	requeued, err := st.FailJob(ctx, j1.ID, "worker-A", "libx265", 13.0, "transient network", true, 5*time.Millisecond)
+	requeued, err := st.FailJob(ctx, j1.ID, "worker-A", claimed.Attempt, "libx265", 13.0, "transient network", true, 5*time.Millisecond)
 	if err != nil || !requeued {
 		t.Fatalf("FailJob retryable should requeue: requeued=%v err=%v", requeued, err)
 	}
@@ -431,12 +442,12 @@ func runStoreQueueContract(t *testing.T, st Store, bucket string) {
 	if err != nil || claimed2 == nil || claimed2.ID != j1.ID || claimed2.Attempt != 2 || claimed2.CredCipher != "cipher-secret-1" {
 		t.Fatalf("second ClaimNextJob mismatch: got=%+v err=%v", claimed2, err)
 	}
-	completed, err := st.CompleteJob(ctx, j1.ID, "worker-B", "libx265", 99999, 22.4)
+	completed, err := st.CompleteJob(ctx, j1.ID, "worker-B", claimed2.Attempt, "libx265", 99999, 22.4)
 	if err != nil || !completed {
 		t.Fatalf("CompleteJob by owner failed: completed=%v err=%v", completed, err)
 	}
 	// M7 guard: duplicate or non-owner CompleteJob must report completed=false
-	completedAgain, err := st.CompleteJob(ctx, j1.ID, "worker-A", "libx265", 99999, 22.4)
+	completedAgain, err := st.CompleteJob(ctx, j1.ID, "worker-A", claimed.Attempt, "libx265", 99999, 22.4)
 	if err != nil || completedAgain {
 		t.Fatalf("CompleteJob by non-owner / already-finished must return false: completed=%v err=%v", completedAgain, err)
 	}
@@ -897,10 +908,343 @@ func TestS3FactoryRuntimeFailoverAndCache(t *testing.T) {
 		t.Fatalf("expected cached TenantS3 client pointer reuse")
 	}
 
-	// Shut down s1 -> next S3 transport failure must automatically fail over to s2
+	// Shut down s1 -> after s3FailoverThreshold consecutive transport errors, must fail over to s2
 	s1.Close()
-	_ = c1.HeadBucket(context.Background(), "b1")
+	for i := 0; i < s3FailoverThreshold; i++ {
+		_ = c1.HeadBucket(context.Background(), "b1")
+	}
 	if f.ActiveEndpoint() != s2.URL {
-		t.Fatalf("expected runtime failover to %s, still on %s", s2.URL, f.ActiveEndpoint())
+		t.Fatalf("expected runtime failover to %s after %d transport errors, still on %s", s2.URL, s3FailoverThreshold, f.ActiveEndpoint())
+	}
+}
+
+// Regression test for review finding 4.1 (PoC M-1):
+// A stale slot on the SAME NodeID must be fenced out by attempt once its lease is reclaimed and re-claimed.
+func TestRegression_FencingByAttemptPreventsSameNodeStaleSlot(t *testing.T) {
+	db, err := OpenDB(filepath.Join(t.TempDir(), "fence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+
+	job := &TranscodeJobRecord{Bucket: "b", ObjectKey: "k", ETag: "e", Mode: "h264", MaxAttempts: 3, CredCipher: "x"}
+	if ok, _, err := db.EnqueueJob(ctx, job); err != nil || !ok {
+		t.Fatalf("enqueue ok=%v err=%v", ok, err)
+	}
+	slotA, err := db.ClaimNextJob(ctx, "node-1", 10*time.Millisecond)
+	if err != nil || slotA == nil || slotA.Attempt != 1 {
+		t.Fatalf("claim A: %+v err=%v", slotA, err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if req, _, err := db.ReclaimExpiredJobs(ctx); err != nil || req != 1 {
+		t.Fatalf("reclaim req=%d err=%v", req, err)
+	}
+	time.Sleep(3100 * time.Millisecond)
+	slotB, err := db.ClaimNextJob(ctx, "node-1", time.Minute)
+	if err != nil || slotB == nil || slotB.Attempt != 2 {
+		t.Fatalf("claim B: %+v err=%v", slotB, err)
+	}
+
+	// Stale slot A (attempt=1) on the SAME node-1 must be rejected by HeartbeatJob, FailJob, and CompleteJob!
+	if owned, err := db.HeartbeatJob(ctx, slotA.ID, "node-1", slotA.Attempt, time.Minute, 50, 1, "libx264"); err != nil || owned {
+		t.Fatalf("stale slot A heartbeat must be fenced out: owned=%v err=%v", owned, err)
+	}
+	if req, err := db.FailJob(ctx, slotA.ID, "node-1", slotA.Attempt, "libx264", 1, "stale fail", true, time.Second); err != nil || req {
+		t.Fatalf("stale slot A FailJob must be fenced out: requeued=%v err=%v", req, err)
+	}
+	if completed, err := db.CompleteJob(ctx, slotA.ID, "node-1", slotA.Attempt, "libx264", 1, 1); err != nil || completed {
+		t.Fatalf("stale slot A CompleteJob must be fenced out: completed=%v err=%v", completed, err)
+	}
+
+	// Active slot B (attempt=2) still owns and completes cleanly
+	if owned, err := db.HeartbeatJob(ctx, slotB.ID, "node-1", slotB.Attempt, time.Minute, 80, 2, "libx264"); err != nil || !owned {
+		t.Fatalf("active slot B heartbeat should succeed: owned=%v err=%v", owned, err)
+	}
+	if completed, err := db.CompleteJob(ctx, slotB.ID, "node-1", slotB.Attempt, "libx264", 1234, 2.5); err != nil || !completed {
+		t.Fatalf("active slot B CompleteJob should succeed: completed=%v err=%v", completed, err)
+	}
+}
+
+// Regression test for review finding P0-5 (PoC H-4):
+// Read-only S3 credentials (HEAD ok, LIST/PUT/DELETE 403) MUST NOT delete media_items, watch_progress,
+// cancel queued jobs, or enqueue transcode jobs.
+func TestRegression_ReadOnlyCredsCannotMutateDBOrEnqueueTranscode(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			if r.URL.Path == "/b1" || r.URL.Path == "/b1/movie.mp4" {
+				w.Header().Set("ETag", `"etag-ro"`)
+				w.Header().Set("Content-Length", "12")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+	}))
+	defer stub.Close()
+
+	db, err := OpenDB(filepath.Join(t.TempDir(), "ro.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	id := MakeMediaID("b1", "movie.mp4")
+	if err := db.Upsert(&MediaRecord{
+		ID: id, Bucket: "b1", ObjectKey: "movie.mp4", ETag: "etag-ro", SizeBytes: 12,
+		Width: 1280, Height: 720, VideoCodec: "h264", AudioCodec: "aac", LastModified: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.SaveProgress(id, "viewer-1", 42, 100)
+	if ok, _, err := db.EnqueueJob(context.Background(), &TranscodeJobRecord{
+		Bucket: "b1", ObjectKey: "movie.mp4", ETag: "etag-ro", Mode: "h264", MaxAttempts: 3, CredCipher: "x",
+	}); err != nil || !ok {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+
+	cfg := &Config{
+		Role: "api", S3Endpoints: []string{stub.URL}, S3PublicEndpoint: stub.URL,
+		S3Region: "us-east-1", S3UsePathStyle: true, S3PresignTTL: time.Hour,
+		DerivedPrefix: ".stream-media", AccessLogDisabled: true,
+	}
+	codec, _ := NewTokenCodec(deriveMasterKey(strings.Repeat("q", 48)))
+	s3f := NewS3Factory(cfg)
+	tc := NewTranscoder(cfg, s3f, db, codec)
+	h := NewServer(cfg, s3f, db, tc, codec).Handler()
+
+	// 1. DELETE /api/derived with read-only creds returns 403 and leaves DB completely intact
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/derived", bytes.NewBufferString(`{"bucket":"b1","object_key":"movie.mp4"}`))
+	delReq.Header.Set("X-S3-Access-Key", "READONLY")
+	delReq.Header.Set("X-S3-Secret-Key", "READONLY")
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for read-only DELETE, got %d body=%s", delRec.Code, delRec.Body.String())
+	}
+	if _, err := db.Get("b1", "movie.mp4"); err != nil {
+		t.Fatalf("media_items row was wrongly deleted by read-only creds: %v", err)
+	}
+	if prog, err := db.GetProgress(id, "viewer-1"); err != nil || prog.Position != 42 {
+		t.Fatalf("watch_progress was wrongly deleted by read-only creds: %+v err=%v", prog, err)
+	}
+	if st, _ := db.QueueStats(context.Background()); st.Queued != 1 {
+		t.Fatalf("queued job was wrongly cancelled by read-only creds: stats=%+v", st)
+	}
+
+	// 2. POST /api/transcode with read-only creds returns 403 before enqueuing
+	tcReq := httptest.NewRequest(http.MethodPost, "/api/transcode", bytes.NewBufferString(`{"bucket":"b1","object_key":"movie.mp4","mode":"h265"}`))
+	tcReq.Header.Set("X-S3-Access-Key", "READONLY")
+	tcReq.Header.Set("X-S3-Secret-Key", "READONLY")
+	tcRec := httptest.NewRecorder()
+	h.ServeHTTP(tcRec, tcReq)
+	if tcRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for read-only POST /api/transcode, got %d body=%s", tcRec.Code, tcRec.Body.String())
+	}
+	if st, _ := db.QueueStats(context.Background()); st.Queued != 1 {
+		t.Fatalf("read-only transcode should not enqueue a new job: stats=%+v", st)
+	}
+}
+
+// Regression test for review finding 4.4 (PoC M-4):
+// Client-side cancellation or request timeout (e.g. player seek/abort) MUST NOT flip S3 activeEndpoint.
+func TestRegression_ClientCancelDoesNotTriggerS3Failover(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer healthy.Close()
+
+	cfg := &Config{S3Endpoints: []string{slow.URL, healthy.URL}, S3Region: "us-east-1", S3UsePathStyle: true}
+	f := NewS3Factory(cfg)
+	cli, _ := f.ForCreds(context.Background(), "AK", "SK")
+
+	for i := 0; i < s3FailoverThreshold+2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, _ = cli.HeadObject(ctx, "b", "k")
+		cancel()
+	}
+	if f.ActiveEndpoint() != slow.URL {
+		t.Fatalf("client-side timeouts must NEVER trigger failover: flipped from %s to %s", slow.URL, f.ActiveEndpoint())
+	}
+}
+
+func TestKeyRingRotationMaxPlayTTLAndTailBuffer(t *testing.T) {
+	s1 := strings.Repeat("1", 48)
+	s2 := strings.Repeat("2", 48)
+	ringOld, err := parseTokenKeyRing("k1:" + s1)
+	if err != nil {
+		t.Fatalf("parse ringOld: %v", err)
+	}
+	ringRotated, err := parseTokenKeyRing("k2:" + s2 + ",k1:" + s1)
+	if err != nil {
+		t.Fatalf("parse ringRotated: %v", err)
+	}
+	cOld, _ := NewTokenCodecFromKeyRing(ringOld, "v2")
+	cNew, _ := NewTokenCodecFromKeyRing(ringRotated, "v2")
+
+	tokOld, err := cOld.Seal(PlayTokenPayload{AK: "AK1", SK: "SK1", Bucket: "b", ETag: "e", Exp: time.Now().Add(time.Hour).Unix()})
+	if err != nil || !strings.HasPrefix(tokOld, "v2.k1.") {
+		t.Fatalf("expected v2.k1. token, got %q err=%v", tokOld, err)
+	}
+	tokNew, err := cNew.Seal(PlayTokenPayload{AK: "AK2", SK: "SK2", Bucket: "b", ETag: "e", Exp: time.Now().Add(time.Hour).Unix()})
+	if err != nil || !strings.HasPrefix(tokNew, "v2.k2.") {
+		t.Fatalf("expected v2.k2. token, got %q err=%v", tokNew, err)
+	}
+	// Rotated ring decrypts BOTH k1 and k2 tokens seamlessly
+	if p, err := cNew.Open(tokOld); err != nil || p.AK != "AK1" {
+		t.Fatalf("rotated ring failed to open k1 token: p=%+v err=%v", p, err)
+	}
+	if p, err := cNew.Open(tokNew); err != nil || p.AK != "AK2" {
+		t.Fatalf("rotated ring failed to open k2 token: p=%+v err=%v", p, err)
+	}
+	if _, err := cOld.Open(tokNew); err != ErrInvalidToken {
+		t.Fatalf("old ring must reject unknown kid k2, got %v", err)
+	}
+
+	// Bounded tailBuffer retains only last N bytes
+	tb := newTailBuffer(16)
+	_, _ = tb.Write([]byte("0123456789abcdefghijklmnopqrstuvwxyz"))
+	if got := tb.String(); got != "klmnopqrstuvwxyz" {
+		t.Fatalf("tailBuffer got %q want klmnopqrstuvwxyz", got)
+	}
+}
+
+func TestProbeNegCacheRateLimitQuotaMetricsAndRedactedLogs(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("ETag", `"etag-neg"`)
+			w.Header().Set("Content-Length", "16")
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut, http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b1</Name><IsTruncated>false</IsTruncated></ListBucketResult>`))
+		}
+	}))
+	defer stub.Close()
+
+	db, err := OpenDB(filepath.Join(t.TempDir(), "obs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cfg := &Config{
+		Role:                "api",
+		S3Endpoints:         []string{stub.URL},
+		S3PublicEndpoint:    stub.URL,
+		S3Region:            "us-east-1",
+		S3UsePathStyle:      true,
+		S3PresignTTL:        2 * time.Hour,
+		MaxPlayTTL:          4 * time.Hour,
+		DerivedPrefix:       ".stream-media",
+		ProbeConcurrency:    2,
+		ProbeNegCacheTTL:    time.Minute,
+		RateLimitRPS:        0.5,
+		RateLimitBurst:      3,
+		TenantMaxActiveJobs: 1,
+		AccessLogDisabled:   true,
+	}
+	codec, _ := NewTokenCodec(deriveMasterKey(strings.Repeat("m", 48)))
+	s3f := NewS3Factory(cfg)
+	tc := NewTranscoder(cfg, s3f, db, codec)
+	srv := NewServer(cfg, s3f, db, tc, codec)
+
+	var probeCalls atomic.Int32
+	srv.probeFunc = func(ctx context.Context, mediaURL, objectKey string) (*probe.Result, error) {
+		probeCalls.Add(1)
+		return nil, context.DeadlineExceeded
+	}
+	h := srv.Handler()
+
+	// 1. Probe negative cache: 2 consecutive POST /api/play on broken object only invoke probeFunc ONCE
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/play", bytes.NewBufferString(`{"bucket":"b1","object_key":"bad.bin","ttl_sec":86400}`))
+		req.Header.Set("X-S3-Access-Key", "AK_RL")
+		req.Header.Set("X-S3-Secret-Key", "SK_RL")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("play #%d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+		// Verify MAX_PLAY_TTL (4h) clamped requested 86400s (24h)
+		var pj map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &pj)
+		exp, _ := time.Parse(time.RFC3339, pj["expires_at"].(string))
+		if time.Until(exp) > 4*time.Hour+5*time.Second {
+			t.Fatalf("ttl_sec=86400 was not clamped to MaxPlayTTL=4h: expires_at=%s", exp)
+		}
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected probeFunc called once due to negative cache, got %d", probeCalls.Load())
+	}
+
+	// 2. Per-AK rate limit: burst=3, 2 already used -> 3rd passes, 4th gets 429
+	req3 := httptest.NewRequest(http.MethodPost, "/api/play", bytes.NewBufferString(`{"bucket":"b1","object_key":"bad.bin"}`))
+	req3.Header.Set("X-S3-Access-Key", "AK_RL")
+	req3.Header.Set("X-S3-Secret-Key", "SK_RL")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("3rd burst call expected 200, got %d", rec3.Code)
+	}
+	req4 := httptest.NewRequest(http.MethodPost, "/api/play", bytes.NewBufferString(`{"bucket":"b1","object_key":"bad.bin"}`))
+	req4.Header.Set("X-S3-Access-Key", "AK_RL")
+	req4.Header.Set("X-S3-Secret-Key", "SK_RL")
+	rec4 := httptest.NewRecorder()
+	h.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th burst call expected 429 rate limit, got %d", rec4.Code)
+	}
+
+	// 3. Per-tenant active job quota: seed 1 queued job for b1 -> POST /api/transcode returns 429
+	_ = db.Upsert(&MediaRecord{
+		ID: MakeMediaID("b1", "v1.mp4"), Bucket: "b1", ObjectKey: "v1.mp4", ETag: "etag-neg", SizeBytes: 16,
+		Width: 1280, Height: 720, VideoCodec: "h264", AudioCodec: "aac", LastModified: time.Now().UTC(),
+	})
+	_, _, _ = db.EnqueueJob(context.Background(), &TranscodeJobRecord{
+		Bucket: "b1", ObjectKey: "other.mp4", ETag: "etag-other", Mode: "h264", MaxAttempts: 2, CredCipher: "x",
+	})
+	tcReq := httptest.NewRequest(http.MethodPost, "/api/transcode", bytes.NewBufferString(`{"bucket":"b1","object_key":"v1.mp4","mode":"h264"}`))
+	tcReq.Header.Set("X-S3-Access-Key", "AK_QUOTA")
+	tcReq.Header.Set("X-S3-Secret-Key", "SK_QUOTA")
+	tcRec := httptest.NewRecorder()
+	h.ServeHTTP(tcRec, tcReq)
+	if tcRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 tenant transcode quota exceeded, got %d body=%s", tcRec.Code, tcRec.Body.String())
+	}
+
+	// 4. Prometheus /metrics endpoint exposes core series
+	mRec := httptest.NewRecorder()
+	h.ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := mRec.Body.String()
+	if mRec.Code != http.StatusOK || !strings.Contains(body, "s3gw_http_requests_total") || !strings.Contains(body, "s3gw_queue_queued 1") {
+		t.Fatalf("unexpected /metrics output: code=%d body=%s", mRec.Code, body)
+	}
+
+	// 5. Access log redacts /api/p/{token}/... and never logs raw AK/SK
+	var logged string
+	obsH := withObservability(nil, true, func(line string) { logged = line }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rLog := httptest.NewRequest(http.MethodGet, "/api/p/v2.SUPERSECRETTOKEN12345/cmaf/seg.m4s", nil)
+	rLog.Header.Set("X-S3-Access-Key", "RAW_ACCESS_KEY_NEVER_LOG")
+	obsH.ServeHTTP(httptest.NewRecorder(), rLog)
+	if strings.Contains(logged, "SUPERSECRETTOKEN12345") || strings.Contains(logged, "RAW_ACCESS_KEY_NEVER_LOG") || !strings.Contains(logged, "/api/p/[redacted]/cmaf/seg.m4s") {
+		t.Fatalf("access log leaked token/AK or did not redact properly: %s", logged)
 	}
 }

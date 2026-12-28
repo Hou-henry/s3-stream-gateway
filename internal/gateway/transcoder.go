@@ -19,7 +19,46 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"s3-stream-gateway/internal/probe"
 )
+
+// tailBuffer is a bounded writer that retains only the last max bytes written (prevents OOM from noisy ffmpeg stderr).
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	if max <= 0 {
+		max = 64 << 10
+	}
+	return &tailBuffer{max: max}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if n >= b.max {
+		b.buf = append(b.buf[:0], p[n-b.max:]...)
+		return n, nil
+	}
+	if len(b.buf)+n > b.max {
+		drop := len(b.buf) + n - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
 
 type Transcoder struct {
 	cfg      *Config
@@ -115,7 +154,7 @@ func (t *Transcoder) WorkerHealthHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":                status,
 			"service":               "s3-stream-gateway",
-			"version":               "3.1",
+			"version":               "3.2",
 			"role":                  t.cfg.Role,
 			"node_id":               t.cfg.NodeID,
 			"db_backend":            t.db.Backend(),
@@ -130,6 +169,9 @@ func (t *Transcoder) WorkerHealthHandler() http.Handler {
 	}
 	mux.HandleFunc("GET /healthz", h)
 	mux.HandleFunc("GET /api/health", h)
+	if !t.cfg.MetricsDisabled {
+		mux.HandleFunc("GET /metrics", defaultMetrics.Handler(t.db, t))
+	}
 	return mux
 }
 
@@ -462,6 +504,7 @@ func (t *Transcoder) Enqueue(ctx context.Context, media *MediaRecord, mode strin
 		return false, "", resolvedLabels, renditions, nil
 	}
 
+	defaultMetrics.IncTranscode(mode, "enqueued")
 	_, _ = t.db.UpdateStreamState(media.Bucket, media.ETag, StreamState{
 		Mode:        mode,
 		Status:      "queued",
@@ -554,7 +597,8 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 	if credErr != nil {
 		msg := "failed to decrypt ephemeral job credentials: " + credErr.Error()
 		log.Printf("[gateway/wk#%d] FAILED job=%s: %s", slot, job.ID, msg)
-		_, _ = t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, job.Encoder, 0, msg, false, 0)
+		_, _ = t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, job.Attempt, job.Encoder, 0, msg, false, 0)
+		defaultMetrics.IncTranscode(job.Mode, "failed")
 		_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
 			Mode: job.Mode, Status: "failed", Encoder: job.Encoder, WorkerID: t.cfg.NodeID,
 			Resolutions: job.Resolutions, Renditions: job.Renditions, Error: msg,
@@ -617,7 +661,7 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 				progMu.Unlock()
 
 				hctx, hcancel := context.WithTimeout(context.Background(), 12*time.Second)
-				owned, herr := t.db.HeartbeatJob(hctx, job.ID, t.cfg.NodeID, t.cfg.JobLeaseDuration, p, sec, enc)
+				owned, herr := t.db.HeartbeatJob(hctx, job.ID, t.cfg.NodeID, job.Attempt, t.cfg.JobLeaseDuration, p, sec, enc)
 				hcancel()
 				if herr != nil {
 					log.Printf("[gateway/wk#%d] heartbeat error job=%s: %v", slot, job.ID, herr)
@@ -668,11 +712,11 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 	cancelJob()
 	<-hbDone
 
-	cleanupRev := func(rev string) {
+	cleanupRev := func(rev string, timeout time.Duration) {
 		if rev == "" {
 			return
 		}
-		cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cctx, ccancel := context.WithTimeout(context.Background(), timeout)
 		defer ccancel()
 		if cs3, cerr := t.s3f.ForCreds(cctx, creds.AK, creds.SK); cerr == nil {
 			prefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, job.ETag, StreamSubPath(job.Mode, rev))
@@ -682,16 +726,18 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 
 	// If we lost lease or job was cancelled by DELETE /api/derived, clean up only our unpublished rev and do not overwrite DB state!
 	if fencedOut.Load() {
-		cleanupRev(newRev)
+		defaultMetrics.IncTranscode(job.Mode, "fenced")
+		cleanupRev(newRev, 60*time.Second)
 		return
 	}
 
 	if runErr != nil {
-		cleanupRev(newRev)
+		cleanupRev(newRev, 60*time.Second)
 		cleanErr := scrubPresignedURLs(runErr.Error())
 		retryable := isRetryableJobError(runErr)
-		requeued, _ := t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, encSec, cleanErr, retryable, 5*time.Second)
+		requeued, _ := t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, job.Attempt, usedEnc, encSec, cleanErr, retryable, 5*time.Second)
 		if requeued {
+			defaultMetrics.IncTranscode(job.Mode, "requeued")
 			log.Printf("[gateway/wk#%d] RETRY scheduled job=%s attempt=%d/%d mode=%s: %s",
 				slot, job.ID, job.Attempt, job.MaxAttempts, job.Mode, cleanErr)
 			_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
@@ -699,6 +745,7 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 				Resolutions: job.Resolutions, Renditions: job.Renditions, EncodeSec: encSec, Error: cleanErr,
 			})
 		} else {
+			defaultMetrics.IncTranscode(job.Mode, "failed")
 			log.Printf("[gateway/wk#%d] FAILED job=%s mode=%s bucket=%s key=%s: %s",
 				slot, job.ID, job.Mode, sanitizeLogValue(job.Bucket), sanitizeLogValue(job.ObjectKey), cleanErr)
 			_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
@@ -709,14 +756,16 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 		return
 	}
 
-	completed, compErr := t.db.CompleteJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, bytesWritten, encSec)
+	completed, compErr := t.db.CompleteJob(context.Background(), job.ID, t.cfg.NodeID, job.Attempt, usedEnc, bytesWritten, encSec)
 	if compErr != nil || !completed {
-		log.Printf("[gateway/wk#%d node=%s] fenced at CompleteJob job=%s completed=%v err=%v; cleaning up unpublished rev=%s",
-			slot, t.cfg.NodeID, job.ID, completed, compErr, newRev)
-		cleanupRev(newRev)
+		defaultMetrics.IncTranscode(job.Mode, "fenced")
+		log.Printf("[gateway/wk#%d node=%s] fenced at CompleteJob job=%s attempt=%d completed=%v err=%v; cleaning up unpublished rev=%s",
+			slot, t.cfg.NodeID, job.ID, job.Attempt, completed, compErr, newRev)
+		cleanupRev(newRev, 60*time.Second)
 		return
 	}
 
+	defaultMetrics.IncTranscode(job.Mode, "completed")
 	log.Printf("[gateway/wk#%d node=%s] DONE job=%s mode=%s rev=%s resolutions=%v bucket=%s key=%s encode=%.2fs bytes=%d",
 		slot, t.cfg.NodeID, job.ID, job.Mode, newRev, job.Resolutions, sanitizeLogValue(job.Bucket), sanitizeLogValue(job.ObjectKey), encSec, bytesWritten)
 
@@ -733,32 +782,46 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 		EncodeSec:    encSec,
 	})
 
-	// Atomic blue/green GC: only delete the previous revision AFTER the new revision is live in DB.
+	// Delayed blue/green GC: wait OldRevGCDelay (default 10m = 2x 300s manifest cache TTL) before deleting
+	// the previous revision so active viewers holding cached manifests never hit 404 during switchover.
 	if oldRev != "" && oldRev != newRev {
-		cleanupRev(oldRev)
+		t.scheduleDelayedCleanup(func() { cleanupRev(oldRev, 10*time.Minute) })
 	} else if oldRev == "" && hadPrevReady {
-		t.cleanupLegacyRootObjects(creds.AK, creds.SK, job.Bucket, job.ETag, job.Mode)
+		akCopy, skCopy, bCopy, eCopy, mCopy := creds.AK, creds.SK, job.Bucket, job.ETag, job.Mode
+		t.scheduleDelayedCleanup(func() { t.cleanupLegacyRootObjects(akCopy, skCopy, bCopy, eCopy, mCopy) })
 	}
 }
 
+func (t *Transcoder) scheduleDelayedCleanup(fn func()) {
+	delay := t.cfg.OldRevGCDelay
+	if delay <= 0 {
+		delay = 10 * time.Minute
+	}
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		<-timer.C
+		if t.draining.Load() {
+			return
+		}
+		fn()
+	}()
+}
+
 func (t *Transcoder) cleanupLegacyRootObjects(ak, sk, bucket, etag, mode string) {
-	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	cctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	s3c, err := t.s3f.ForCreds(cctx, ak, sk)
 	if err != nil {
 		return
 	}
 	basePrefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, etag, ModeSubDir(mode))
-	objs, err := s3c.ListObjects(cctx, bucket, basePrefix)
+	_, rootKeys, err := s3c.ListSubDirs(cctx, bucket, basePrefix)
 	if err != nil {
 		return
 	}
-	for _, o := range objs {
-		rel := strings.TrimPrefix(o.Key, basePrefix)
-		// Only delete legacy root files (no nested rev subdir slash)
-		if rel != "" && !strings.Contains(rel, "/") {
-			_ = s3c.DeleteObject(cctx, bucket, o.Key)
-		}
+	for _, k := range rootKeys {
+		_ = s3c.DeleteObject(cctx, bucket, k)
 	}
 }
 
@@ -773,6 +836,7 @@ func isRetryableJobError(err error) bool {
 	for _, fatal := range []string{
 		"access denied", "403", "nosuchbucket", "nosuchkey", "not found",
 		"not available in local ffmpeg", "does not support", "unsupported resolution",
+		"etag changed",
 	} {
 		if strings.Contains(s, fatal) {
 			return false
@@ -811,6 +875,8 @@ func (t *Transcoder) ExtractThumbnail(ctx context.Context, s3c *TenantS3, m *Med
 
 	cmd := exec.CommandContext(tctx, "ffmpeg",
 		"-y", "-v", "error",
+		"-protocol_whitelist", probe.AllowedInputProtocols,
+		"-format_whitelist", probe.AllowedInputFormats,
 		"-ss", fmt.Sprintf("%.2f", seekSec),
 		"-i", srcURL,
 		"-frames:v", "1",
@@ -821,6 +887,8 @@ func (t *Transcoder) ExtractThumbnail(ctx context.Context, s3c *TenantS3, m *Med
 	if err := cmd.Run(); err != nil {
 		cmd2 := exec.CommandContext(tctx, "ffmpeg",
 			"-y", "-v", "error",
+			"-protocol_whitelist", probe.AllowedInputProtocols,
+			"-format_whitelist", probe.AllowedInputFormats,
 			"-i", srcURL,
 			"-frames:v", "1",
 			"-vf", "scale=640:-2",
@@ -854,6 +922,13 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 		return usedEnc, "", 0, 0, fmt.Errorf("init tenant S3 client: %w", err)
 	}
 
+	// Verify source ETag still matches the enqueued job before encoding (prevents publishing overwritten content under an old ETag)
+	if headBefore, herr := s3c.HeadObject(ctx, m.Bucket, m.ObjectKey); herr != nil {
+		return usedEnc, "", 0, 0, fmt.Errorf("verify source object before encode: %w", herr)
+	} else if job.ETag != "" && headBefore.ETag != "" && headBefore.ETag != job.ETag {
+		return usedEnc, "", 0, 0, fmt.Errorf("source object etag changed before encode (want %s got %s)", job.ETag, headBefore.ETag)
+	}
+
 	srcURL, err := s3c.PresignGet(ctx, m.Bucket, m.ObjectKey, 4*time.Hour, false)
 	if err != nil {
 		return usedEnc, "", 0, 0, fmt.Errorf("presign source: %w", err)
@@ -873,6 +948,8 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	args := []string{
 		"-y",
 		"-v", "warning",
+		"-protocol_whitelist", probe.AllowedInputProtocols,
+		"-format_whitelist", probe.AllowedInputFormats,
 		"-progress", "pipe:1",
 		"-nostats",
 		"-threads", strconv.Itoa(t.cfg.FFmpegThreads),
@@ -949,8 +1026,8 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	if err != nil {
 		return usedEnc, "", 0, 0, err
 	}
-	var stderrBuf strings.Builder
-	cmd.Stderr = &stderrBuf
+	stderrBuf := newTailBuffer(64 << 10)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		return usedEnc, "", 0, 0, fmt.Errorf("start ffmpeg: %w", err)
@@ -983,17 +1060,37 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 		normalizeHEVCManifests(cmafDir)
 	}
 
+	// Single-pass multi-track WebVTT subtitle extraction (avoids re-reading full source N times)
+	var missingSubs []probe.SubtitleTrack
 	for _, sub := range m.Subtitles {
 		subKey := fmt.Sprintf("%s/%s/subs/sub_%d.vtt", t.cfg.DerivedPrefix, m.ETag, sub.Index)
-		if s3c.Exists(ctx, m.Bucket, subKey) {
-			continue
+		if !s3c.Exists(ctx, m.Bucket, subKey) {
+			missingSubs = append(missingSubs, sub)
 		}
-		vttLocal := filepath.Join(subsDir, fmt.Sprintf("sub_%d.vtt", sub.Index))
-		subCmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-v", "error", "-i", srcURL,
-			"-map", fmt.Sprintf("0:s:%d", sub.Index), "-c:s", "webvtt", vttLocal)
-		if err := subCmd.Run(); err == nil {
-			_ = s3c.PutFile(ctx, m.Bucket, subKey, "text/vtt; charset=utf-8", vttLocal)
+	}
+	if len(missingSubs) > 0 {
+		subArgs := []string{
+			"-y", "-v", "error",
+			"-protocol_whitelist", probe.AllowedInputProtocols,
+			"-format_whitelist", probe.AllowedInputFormats,
+			"-i", srcURL,
 		}
+		for _, sub := range missingSubs {
+			vttLocal := filepath.Join(subsDir, fmt.Sprintf("sub_%d.vtt", sub.Index))
+			subArgs = append(subArgs, "-map", fmt.Sprintf("0:s:%d", sub.Index), "-c:s", "webvtt", vttLocal)
+		}
+		if err := exec.CommandContext(ctx, "ffmpeg", subArgs...).Run(); err == nil {
+			for _, sub := range missingSubs {
+				vttLocal := filepath.Join(subsDir, fmt.Sprintf("sub_%d.vtt", sub.Index))
+				subKey := fmt.Sprintf("%s/%s/subs/sub_%d.vtt", t.cfg.DerivedPrefix, m.ETag, sub.Index)
+				_ = s3c.PutFile(ctx, m.Bucket, subKey, "text/vtt; charset=utf-8", vttLocal)
+			}
+		}
+	}
+
+	// Re-check source ETag right before publishing derived assets
+	if headAfter, herr := s3c.HeadObject(ctx, m.Bucket, m.ObjectKey); herr == nil && job.ETag != "" && headAfter.ETag != "" && headAfter.ETag != job.ETag {
+		return usedEnc, "", 0, encodeSec, fmt.Errorf("source object etag changed during transcode (want %s got %s)", job.ETag, headAfter.ETag)
 	}
 
 	entries, err := os.ReadDir(cmafDir)

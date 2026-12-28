@@ -17,6 +17,12 @@ import (
 
 const minExplicitSecretLen = 32
 
+type TokenKeyEntry struct {
+	KID       string
+	MasterKey [32]byte
+	LegacyKey [32]byte
+}
+
 type Config struct {
 	Role                 string // all | api | worker
 	NodeID               string
@@ -30,9 +36,15 @@ type Config struct {
 	S3Region             string
 	S3UsePathStyle       bool
 	S3PresignTTL         time.Duration
+	MaxPlayTTL           time.Duration
 	DerivedPrefix        string
 	TranscodeConcurrency int
 	ThumbConcurrency     int
+	ProbeConcurrency     int
+	ProbeNegCacheTTL     time.Duration
+	RateLimitRPS         float64
+	RateLimitBurst       int
+	TenantMaxActiveJobs  int
 	FFmpegThreads        int
 	TranscodeTmpDir      string
 	JobLeaseDuration     time.Duration
@@ -42,12 +54,16 @@ type Config struct {
 	JobCredTTL           time.Duration
 	JobExecTimeout       time.Duration
 	DrainTimeout         time.Duration
+	OldRevGCDelay        time.Duration
 	DocsDisabled         bool
+	MetricsDisabled      bool
+	AccessLogDisabled    bool
 	HealthExposeDetails  bool
 	CORSAllowedOrigins   []string
 	PlayTokenKey         [32]byte
 	LegacyTokenKey       [32]byte
-	TokenSignVersion     string // "v2" (default, HKDF) or "v1" (rolling-upgrade Phase 1 compat with v3.0 peers)
+	TokenKeyRing         []TokenKeyEntry // first entry signs; all entries can decrypt (kid rotation)
+	TokenSignVersion     string          // "v2" (default, HKDF) or "v1" (rolling-upgrade Phase 1 compat with v3.0 peers)
 	HasExplicitTokenKey  bool
 }
 
@@ -65,7 +81,13 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		return nil, fmt.Errorf("invalid GATEWAY_ROLE %q: must be one of all, api, worker", role)
 	}
 
-	endpointsRaw := getEnv("S3_ENDPOINTS", getEnv("S3_ENDPOINT", "http://10.19.1.93:8333,http://10.19.1.91:8333,http://10.19.1.92:8333"))
+	endpointsRaw := strings.TrimSpace(getEnv("S3_ENDPOINTS", getEnv("S3_ENDPOINT", "")))
+	if endpointsRaw == "" {
+		if role == "api" || role == "worker" {
+			return nil, fmt.Errorf("S3_ENDPOINTS must be explicitly configured when GATEWAY_ROLE=%s", role)
+		}
+		endpointsRaw = "http://127.0.0.1:8333"
+	}
 	var endpoints []string
 	for _, ep := range strings.Split(endpointsRaw, ",") {
 		ep = strings.TrimSpace(ep)
@@ -74,7 +96,7 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		}
 	}
 	if len(endpoints) == 0 {
-		endpoints = []string{"http://10.19.1.93:8333"}
+		endpoints = []string{"http://127.0.0.1:8333"}
 	}
 
 	publicEP := strings.TrimRight(strings.TrimSpace(getEnv("S3_PUBLIC_ENDPOINT", "")), "/")
@@ -83,6 +105,14 @@ func LoadConfig(roleOverride string) (*Config, error) {
 	}
 
 	ttl := getEnvDuration("S3_PRESIGN_TTL", 2*time.Hour)
+	maxPlayTTL := getEnvDuration("MAX_PLAY_TTL", 4*time.Hour)
+	if maxPlayTTL < time.Minute {
+		maxPlayTTL = time.Minute
+	}
+	if ttl > maxPlayTTL {
+		ttl = maxPlayTTL
+	}
+
 	leaseDur := getEnvDuration("JOB_LEASE_DURATION", 45*time.Second)
 	if leaseDur < 15*time.Second {
 		leaseDur = 15 * time.Second
@@ -107,9 +137,15 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		jobExecTimeout = 5 * time.Minute
 	}
 	drainTimeout := getEnvDuration("DRAIN_TIMEOUT", 30*time.Minute)
+	oldRevGCDelay := getEnvDuration("OLD_REV_GC_DELAY", 10*time.Minute)
+	probeNegTTL := getEnvDuration("PROBE_NEG_CACHE_TTL", 60*time.Second)
 
 	concurrency := getEnvInt("TRANSCODE_CONCURRENCY", 2, 1)
 	thumbConc := getEnvInt("THUMB_CONCURRENCY", 2, 1)
+	probeConc := getEnvInt("PROBE_CONCURRENCY", 4, 1)
+	rateRPS := getEnvFloat("RATE_LIMIT_RPS", 30, 0)
+	rateBurst := getEnvInt("RATE_LIMIT_BURST", 60, 1)
+	tenantMaxJobs := getEnvInt("TENANT_MAX_ACTIVE_JOBS", 4, 0)
 	threads := getEnvInt("FFMPEG_THREADS", 6, 1)
 	maxAttempts := getEnvInt("JOB_MAX_ATTEMPTS", 3, 1)
 
@@ -132,17 +168,42 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		_ = os.MkdirAll(tmpDir, 0o755)
 	}
 
+	ringRaw := strings.TrimSpace(getEnv("PLAY_TOKEN_SECRETS", ""))
 	envSecret := getEnv("PLAY_TOKEN_SECRET", "")
-	if envSecret == "" && (role == "api" || role == "worker") {
-		return nil, fmt.Errorf("PLAY_TOKEN_SECRET must be explicitly configured and identical across all nodes when GATEWAY_ROLE=%s", role)
+	var ring []TokenKeyEntry
+	hasExplicit := ringRaw != "" || envSecret != ""
+
+	if ringRaw != "" {
+		parsed, err := parseTokenKeyRing(ringRaw)
+		if err != nil {
+			return nil, err
+		}
+		ring = parsed
+		// Also append PLAY_TOKEN_SECRET as fallback decryptor if both are provided during migration
+		if envSecret != "" {
+			if len(envSecret) < minExplicitSecretLen {
+				return nil, fmt.Errorf("PLAY_TOKEN_SECRET is too short (%d chars); must be at least %d random characters", len(envSecret), minExplicitSecretLen)
+			}
+			ring = append(ring, TokenKeyEntry{
+				KID:       "",
+				MasterKey: deriveMasterKey(envSecret),
+				LegacyKey: sha256.Sum256([]byte(envSecret)),
+			})
+		}
+	} else {
+		if envSecret == "" && (role == "api" || role == "worker") {
+			return nil, fmt.Errorf("PLAY_TOKEN_SECRET (or PLAY_TOKEN_SECRETS) must be explicitly configured and identical across all nodes when GATEWAY_ROLE=%s", role)
+		}
+		if envSecret != "" && len(envSecret) < minExplicitSecretLen {
+			return nil, fmt.Errorf("PLAY_TOKEN_SECRET is too short (%d chars); must be at least %d random characters (e.g. openssl rand -hex 32)", len(envSecret), minExplicitSecretLen)
+		}
+		key, legacyKey, err := loadOrGenerateTokenKey(dataDir, envSecret)
+		if err != nil {
+			return nil, err
+		}
+		ring = []TokenKeyEntry{{KID: "", MasterKey: key, LegacyKey: legacyKey}}
 	}
-	if envSecret != "" && len(envSecret) < minExplicitSecretLen {
-		return nil, fmt.Errorf("PLAY_TOKEN_SECRET is too short (%d chars); must be at least %d random characters (e.g. openssl rand -hex 32)", len(envSecret), minExplicitSecretLen)
-	}
-	key, legacyKey, err := loadOrGenerateTokenKey(dataDir, envSecret)
-	if err != nil {
-		return nil, err
-	}
+
 	signVer := strings.ToLower(strings.TrimSpace(getEnv("TOKEN_SIGN_VERSION", "v2")))
 	if signVer != "v1" && signVer != "v2" {
 		return nil, fmt.Errorf("invalid TOKEN_SIGN_VERSION %q: must be v1 or v2", signVer)
@@ -182,9 +243,15 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		S3Region:             getEnv("S3_REGION", "us-east-1"),
 		S3UsePathStyle:       getEnvBool("S3_USE_PATH_STYLE", true),
 		S3PresignTTL:         ttl,
+		MaxPlayTTL:           maxPlayTTL,
 		DerivedPrefix:        derivedPrefix,
 		TranscodeConcurrency: concurrency,
 		ThumbConcurrency:     thumbConc,
+		ProbeConcurrency:     probeConc,
+		ProbeNegCacheTTL:     probeNegTTL,
+		RateLimitRPS:         rateRPS,
+		RateLimitBurst:       rateBurst,
+		TenantMaxActiveJobs:  tenantMaxJobs,
 		FFmpegThreads:        threads,
 		TranscodeTmpDir:      tmpDir,
 		JobLeaseDuration:     leaseDur,
@@ -194,14 +261,55 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		JobCredTTL:           jobCredTTL,
 		JobExecTimeout:       jobExecTimeout,
 		DrainTimeout:         drainTimeout,
+		OldRevGCDelay:        oldRevGCDelay,
 		DocsDisabled:         !getEnvBool("DOCS_ENABLED", true),
+		MetricsDisabled:      !getEnvBool("METRICS_ENABLED", true),
+		AccessLogDisabled:    !getEnvBool("ACCESS_LOG_ENABLED", true),
 		HealthExposeDetails:  getEnvBool("HEALTH_EXPOSE_DETAILS", false),
 		CORSAllowedOrigins:   corsOrigins,
-		PlayTokenKey:         key,
-		LegacyTokenKey:       legacyKey,
+		PlayTokenKey:         ring[0].MasterKey,
+		LegacyTokenKey:       ring[0].LegacyKey,
+		TokenKeyRing:         ring,
 		TokenSignVersion:     signVer,
-		HasExplicitTokenKey:  envSecret != "",
+		HasExplicitTokenKey:  hasExplicit,
 	}, nil
+}
+
+// parseTokenKeyRing parses "kid2:<secret2>,kid1:<secret1>" for zero-downtime key rotation.
+func parseTokenKeyRing(raw string) ([]TokenKeyEntry, error) {
+	var out []TokenKeyEntry
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		kid, sec, ok := strings.Cut(part, ":")
+		if !ok {
+			return nil, fmt.Errorf("invalid PLAY_TOKEN_SECRETS entry: expected 'kid:secret'")
+		}
+		kid = strings.TrimSpace(kid)
+		sec = strings.TrimSpace(sec)
+		if kid == "" || strings.ContainsAny(kid, "./ \t\r\n") || len(kid) > 32 {
+			return nil, fmt.Errorf("invalid key id %q in PLAY_TOKEN_SECRETS", kid)
+		}
+		if seen[kid] {
+			return nil, fmt.Errorf("duplicate key id %q in PLAY_TOKEN_SECRETS", kid)
+		}
+		if len(sec) < minExplicitSecretLen {
+			return nil, fmt.Errorf("secret for key id %q is too short (%d chars); must be >= %d", kid, len(sec), minExplicitSecretLen)
+		}
+		seen[kid] = true
+		out = append(out, TokenKeyEntry{
+			KID:       kid,
+			MasterKey: deriveMasterKey(sec),
+			LegacyKey: sha256.Sum256([]byte(sec)),
+		})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("PLAY_TOKEN_SECRETS contains no valid entries")
+	}
+	return out, nil
 }
 
 func (c *Config) DBPath() string {
@@ -228,12 +336,10 @@ func hkdfSHA25632(ikm, salt, info []byte) [32]byte {
 	if len(salt) == 0 {
 		salt = make([]byte, sha256.Size)
 	}
-	// Extract: PRK = HMAC-Hash(salt, IKM)
 	extract := hmac.New(sha256.New, salt)
 	extract.Write(ikm)
 	prk := extract.Sum(nil)
 
-	// Expand (L = 32 = HashLen, N = 1): T(1) = HMAC-Hash(PRK, info || 0x01)
 	expand := hmac.New(sha256.New, prk)
 	expand.Write(info)
 	expand.Write([]byte{0x01})
@@ -268,7 +374,6 @@ func loadOrGenerateTokenKey(dataDir, envSecret string) ([32]byte, [32]byte, erro
 	}
 	hexKey := hex.EncodeToString(buf)
 
-	// Atomic create with O_CREATE|O_EXCL so concurrent single-node startups never race or overwrite
 	f, err := os.OpenFile(secretFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
 		_, werr := f.WriteString(hexKey + "\n")
@@ -348,6 +453,18 @@ func getEnvInt(key string, fallback, minVal int) int {
 		return fallback
 	}
 	return n
+}
+
+func getEnvFloat(key string, fallback, minVal float64) float64 {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || f < minVal {
+		return fallback
+	}
+	return f
 }
 
 func getEnvDuration(key string, fallback time.Duration) time.Duration {

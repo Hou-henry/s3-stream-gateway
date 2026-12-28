@@ -8,6 +8,10 @@ Type=simple
 User=dapp
 Group=dapp
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/s3-stream-gateway/data /dev/shm
 WorkingDirectory=/opt/s3-stream-gateway
 EnvironmentFile=/opt/s3-stream-gateway/.env
 Environment=WORKER_HEALTH_ADDR=:8095
@@ -22,7 +26,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=1800
 LimitNOFILE=65536
 # Production 40C/126GB node: CPUQuota=1600% MemoryLimit=16G (EL7) / MemoryMax=16G (EL8+)
-# Test 4C node: CPUQuota=200% MemoryLimit=2G
+# Note: tmpfs/shmem counts toward cgroup memory; use local NVMe scratch for >1h 4K videos!
 CPUQuota=200%
 MemoryLimit=2G
 

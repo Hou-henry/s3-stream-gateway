@@ -26,21 +26,43 @@ import (
 const maxJSONBodyBytes = 64 << 10 // 64 KiB
 
 type Server struct {
-	cfg    *Config
-	s3f    *S3Factory
-	db     Store
-	tc     *Transcoder
-	tokens *TokenCodec
+	cfg     *Config
+	s3f     *S3Factory
+	db      Store
+	tc      *Transcoder
+	tokens  *TokenCodec
+	metrics *Metrics
+	limiter *akRateLimiter
 
 	thumbSem      chan struct{}
 	thumbMu       sync.Mutex
 	thumbInFlight map[string]bool
+
+	probeSem      chan struct{}
+	probeNegMu    sync.Mutex
+	probeNegCache map[string]time.Time
+	probeNegTTL   time.Duration
+	probeFunc     func(ctx context.Context, mediaURL, objectKey string) (*probe.Result, error)
 }
 
 func NewServer(cfg *Config, s3f *S3Factory, db Store, tc *Transcoder, tokens *TokenCodec) *Server {
 	tcConc := 2
-	if cfg != nil && cfg.ThumbConcurrency > 0 {
-		tcConc = cfg.ThumbConcurrency
+	probeConc := 4
+	probeNegTTL := 60 * time.Second
+	var rl *akRateLimiter
+	if cfg != nil {
+		if cfg.ThumbConcurrency > 0 {
+			tcConc = cfg.ThumbConcurrency
+		}
+		if cfg.ProbeConcurrency > 0 {
+			probeConc = cfg.ProbeConcurrency
+		}
+		if cfg.ProbeNegCacheTTL > 0 {
+			probeNegTTL = cfg.ProbeNegCacheTTL
+		}
+		if cfg.RateLimitRPS > 0 {
+			rl = newAKRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
+		}
 	}
 	return &Server{
 		cfg:           cfg,
@@ -48,8 +70,14 @@ func NewServer(cfg *Config, s3f *S3Factory, db Store, tc *Transcoder, tokens *To
 		db:            db,
 		tc:            tc,
 		tokens:        tokens,
+		metrics:       defaultMetrics,
+		limiter:       rl,
 		thumbSem:      make(chan struct{}, tcConc),
 		thumbInFlight: make(map[string]bool),
+		probeSem:      make(chan struct{}, probeConc),
+		probeNegCache: make(map[string]time.Time),
+		probeNegTTL:   probeNegTTL,
+		probeFunc:     probe.ProbeURL,
 	}
 }
 
@@ -70,8 +98,11 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /openapi.json", s.handleOpenAPIJSON)
 	}
 
-	// Public health endpoint
+	// Public health & Prometheus / OpenMetrics endpoints
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	if s.cfg == nil || !s.cfg.MetricsDisabled {
+		mux.HandleFunc("GET /metrics", s.metrics.Handler(s.db, s.tc))
+	}
 
 	// Business backend management APIs (require X-S3-Access-Key & X-S3-Secret-Key)
 	mux.HandleFunc("POST /api/play", s.handlePlay)
@@ -85,10 +116,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("HEAD /api/p/{token}/{path...}", s.handlePlayProxy)
 
 	var origins []string
+	logEnabled := true
 	if s.cfg != nil {
 		origins = s.cfg.CORSAllowedOrigins
+		logEnabled = !s.cfg.AccessLogDisabled
 	}
-	return withRecovery(withCORS(origins, mux))
+	return withRecovery(withObservability(s.metrics, logEnabled, nil, withCORS(origins, mux)))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -118,7 +151,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"status":                status,
 		"service":               "s3-stream-gateway",
-		"version":               "3.1",
+		"version":               "3.2",
 		"role":                  s.cfg.Role,
 		"node_id":               s.cfg.NodeID,
 		"db_backend":            backend,
@@ -150,6 +183,12 @@ func (s *Server) extractTenant(r *http.Request) (ak, sk string, cli *TenantS3, o
 	sk = strings.TrimSpace(r.Header.Get("X-S3-Secret-Key"))
 	if ak == "" || sk == "" {
 		return "", "", nil, false, http.StatusUnauthorized, "missing X-S3-Access-Key or X-S3-Secret-Key header"
+	}
+	if s.limiter != nil && !s.limiter.Allow(ak) {
+		if s.metrics != nil {
+			s.metrics.rateLimitReject.Add(1)
+		}
+		return "", "", nil, false, http.StatusTooManyRequests, "rate limit exceeded for access key; please retry later"
 	}
 	c, err := s.s3f.ForCreds(r.Context(), ak, sk)
 	if err != nil {
@@ -216,15 +255,55 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key, 
 		return existing, http.StatusOK, ""
 	}
 
-	// Lazy Range ffprobe (never downloads full object)
-	probeURL, err := s3c.PresignGet(ctx, bucket, key, 15*time.Minute, false)
-	if err != nil {
-		return nil, http.StatusBadGateway, "failed to presign object for probe"
-	}
-	pr, probeErr := probe.ProbeURL(ctx, probeURL, key)
-	if probeErr != nil {
-		log.Printf("[gateway/probe] warning bucket=%s key=%s: %s", sanitizeLogValue(bucket), sanitizeLogValue(key), scrubPresignedURLs(probeErr.Error()))
+	// Lazy Range ffprobe bounded by semaphore + short negative cache (prevents DoS on corrupt/non-media objects)
+	negKey := bucket + "|" + key + "|" + info.ETag
+	var pr *probe.Result
+	var probeErr error
+
+	if s.isProbeNegCached(negKey) {
+		if s.metrics != nil {
+			s.metrics.IncProbe("neg_cache")
+		}
+		probeErr = errors.New("probe recently failed (negative cache)")
 		pr = &probe.Result{Subtitles: []probe.SubtitleTrack{}}
+	} else {
+		probeURL, err := s3c.PresignGet(ctx, bucket, key, 15*time.Minute, false)
+		if err != nil {
+			return nil, http.StatusBadGateway, "failed to presign object for probe"
+		}
+		waitTimer := time.NewTimer(3 * time.Second)
+		select {
+		case s.probeSem <- struct{}{}:
+			waitTimer.Stop()
+		case <-ctx.Done():
+			waitTimer.Stop()
+			return nil, http.StatusRequestTimeout, "request cancelled while waiting for probe slot"
+		case <-waitTimer.C:
+			if s.metrics != nil {
+				s.metrics.IncProbe("rejected")
+			}
+			return nil, http.StatusServiceUnavailable, "media probe capacity busy; please retry"
+		}
+
+		if s.metrics != nil {
+			s.metrics.probeInFlight.Add(1)
+		}
+		pr, probeErr = s.probeFunc(ctx, probeURL, key)
+		if s.metrics != nil {
+			s.metrics.probeInFlight.Add(-1)
+		}
+		<-s.probeSem
+
+		if probeErr != nil {
+			if s.metrics != nil {
+				s.metrics.IncProbe("error")
+			}
+			s.setProbeNegCache(negKey)
+			log.Printf("[gateway/probe] warning bucket=%s key=%s: %s", sanitizeLogValue(bucket), sanitizeLogValue(key), scrubPresignedURLs(probeErr.Error()))
+			pr = &probe.Result{Subtitles: []probe.SubtitleTrack{}}
+		} else if s.metrics != nil {
+			s.metrics.IncProbe("ok")
+		}
 	}
 
 	streams := map[string]StreamState{}
@@ -323,41 +402,68 @@ func (s *Server) scheduleThumbnail(rec *MediaRecord, ak, sk string) {
 	}(cp, ak, sk)
 }
 
-// findReadyRev checks for a ready manifest under either versioned ({mode}/{rev}/manifest.mpd) or legacy ({mode}/manifest.mpd) layout.
+func (s *Server) isProbeNegCached(key string) bool {
+	now := time.Now()
+	s.probeNegMu.Lock()
+	defer s.probeNegMu.Unlock()
+	exp, ok := s.probeNegCache[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(s.probeNegCache, key)
+		return false
+	}
+	return true
+}
+
+func (s *Server) setProbeNegCache(key string) {
+	now := time.Now()
+	s.probeNegMu.Lock()
+	defer s.probeNegMu.Unlock()
+	if len(s.probeNegCache) > 2048 {
+		for k, exp := range s.probeNegCache {
+			if now.After(exp) {
+				delete(s.probeNegCache, k)
+			}
+		}
+	}
+	s.probeNegCache[key] = now.Add(s.probeNegTTL)
+}
+
+// findReadyRev discovers versioned ({mode}/{rev}/manifest.mpd) or legacy ({mode}/manifest.mpd) outputs
+// using a single Delimiter="/" listing (never paginating thousands of .m4s segment objects).
 func (s *Server) findReadyRev(ctx context.Context, s3c *TenantS3, bucket, etag, mode string) (string, bool) {
 	basePrefix := fmt.Sprintf("%s/%s/%s/", s.cfg.DerivedPrefix, etag, ModeSubDir(mode))
-	objs, err := s3c.ListObjects(ctx, bucket, basePrefix)
+	subDirs, rootKeys, err := s3c.ListSubDirs(ctx, bucket, basePrefix)
 	if err == nil {
 		bestRev := ""
 		var bestMod time.Time
 		foundVersioned := false
-		foundLegacy := false
-		for _, o := range objs {
-			rel := strings.TrimPrefix(o.Key, basePrefix)
-			if rel == "manifest.mpd" {
-				foundLegacy = true
+		for _, cp := range subDirs {
+			rev := strings.Trim(strings.TrimPrefix(cp, basePrefix), "/")
+			if rev == "" || strings.Contains(rev, "/") {
 				continue
 			}
-			if strings.HasSuffix(rel, "/manifest.mpd") {
-				rev := strings.TrimSuffix(rel, "/manifest.mpd")
-				if rev != "" && !strings.Contains(rev, "/") {
-					if !foundVersioned || o.LastModified.After(bestMod) {
-						bestRev = rev
-						bestMod = o.LastModified
-						foundVersioned = true
-					}
+			if info, herr := s3c.HeadObject(ctx, bucket, cp+"manifest.mpd"); herr == nil {
+				if !foundVersioned || info.LastModified.After(bestMod) {
+					bestRev = rev
+					bestMod = info.LastModified
+					foundVersioned = true
 				}
 			}
 		}
 		if foundVersioned {
 			return bestRev, true
 		}
-		if foundLegacy {
-			return "", true
+		for _, k := range rootKeys {
+			if strings.TrimPrefix(k, basePrefix) == "manifest.mpd" {
+				return "", true
+			}
 		}
 		return "", false
 	}
-	// Fallback if ListObjects failed: probe legacy manifest path directly
+	// Fallback if ListSubDirs failed: probe legacy manifest path directly
 	if s3c.Exists(ctx, bucket, basePrefix+"manifest.mpd") {
 		return "", true
 	}
@@ -399,8 +505,22 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ttl := s.cfg.S3PresignTTL
-	if req.TTLSec >= 60 && req.TTLSec <= 86400 {
-		ttl = time.Duration(req.TTLSec) * time.Second
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	maxTTL := s.cfg.MaxPlayTTL
+	if maxTTL <= 0 {
+		maxTTL = 4 * time.Hour
+	}
+	if req.TTLSec >= 60 {
+		reqTTL := time.Duration(req.TTLSec) * time.Second
+		if reqTTL > maxTTL {
+			reqTTL = maxTTL
+		}
+		ttl = reqTTL
+	}
+	if ttl > maxTTL {
+		ttl = maxTTL
 	}
 	expAt := time.Now().Add(ttl).UTC()
 
@@ -605,6 +725,26 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Per-tenant active job quota (prevents one tenant from monopolizing the worker pool)
+	if s.cfg.TenantMaxActiveJobs > 0 {
+		activeCnt, qerr := s.db.CountActiveJobsByBucket(r.Context(), bucket)
+		if qerr != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to check tenant transcode quota")
+			return
+		}
+		if activeCnt >= s.cfg.TenantMaxActiveJobs {
+			writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("tenant active transcode quota exceeded (%d/%d)", activeCnt, s.cfg.TenantMaxActiveJobs))
+			return
+		}
+	}
+
+	// Verify caller credentials have write permission on derived prefix BEFORE consuming worker CPU
+	if werr := s3c.CheckWritePermission(r.Context(), bucket, s.cfg.DerivedPrefix); werr != nil {
+		code, em := ClassifyS3Error(werr)
+		writeErr(w, code, em)
+		return
+	}
+
 	started, jobID, labels, rends, err := s.tc.Enqueue(r.Context(), rec, mode, req.Resolutions, ak, sk)
 	if err != nil {
 		if strings.Contains(err.Error(), "does not support") || strings.Contains(err.Error(), "only supports") || strings.Contains(err.Error(), "unsupported resolution") {
@@ -803,18 +943,25 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Selective per-codec cleanup
+	// Selective per-codec cleanup: prove S3 delete/write permission FIRST before cancelling jobs or mutating DB
 	if modeFilter != "" && modeFilter != "all" {
 		normMode := NormalizeMode(modeFilter)
-		if err := s.db.CancelActiveJobs(r.Context(), bucket, etag, normMode); err != nil {
-			log.Printf("[gateway/delete] cancel active jobs warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
-		}
 		prefix := fmt.Sprintf("%s/%s/%s/", s.cfg.DerivedPrefix, etag, ModeSubDir(normMode))
 		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
 		if derr != nil {
 			code, em := ClassifyS3Error(derr)
 			writeErr(w, code, em)
 			return
+		}
+		if del == 0 {
+			if werr := s3c.CheckWritePermission(r.Context(), bucket, s.cfg.DerivedPrefix); werr != nil {
+				code, em := ClassifyS3Error(werr)
+				writeErr(w, code, em)
+				return
+			}
+		}
+		if err := s.db.CancelActiveJobs(r.Context(), bucket, etag, normMode); err != nil {
+			log.Printf("[gateway/delete] cancel active jobs warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
 		}
 		if _, err := s.db.RemoveStreamState(bucket, etag, normMode); err != nil {
 			log.Printf("[gateway/delete] remove stream state warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
@@ -829,7 +976,39 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Full cleanup (source deleted or clearing all derived artifacts)
+	// Full cleanup: verify S3 delete/write permission FIRST before cancelling active jobs or deleting media_items / watch_progress
+	curRefs, cerr := s.db.CountByETag(bucket, etag)
+	if cerr != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to verify etag references")
+		return
+	}
+	willDeletePrefix := (existing == nil && curRefs == 0) || (existing != nil && curRefs <= 1)
+
+	gcCount := 0
+	if willDeletePrefix {
+		prefix := fmt.Sprintf("%s/%s/", s.cfg.DerivedPrefix, etag)
+		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
+		if derr != nil {
+			code, em := ClassifyS3Error(derr)
+			writeErr(w, code, em)
+			return
+		}
+		if del == 0 {
+			if werr := s3c.CheckWritePermission(r.Context(), bucket, s.cfg.DerivedPrefix); werr != nil {
+				code, em := ClassifyS3Error(werr)
+				writeErr(w, code, em)
+				return
+			}
+		}
+		gcCount = del
+	} else {
+		if werr := s3c.CheckWritePermission(r.Context(), bucket, s.cfg.DerivedPrefix); werr != nil {
+			code, em := ClassifyS3Error(werr)
+			writeErr(w, code, em)
+			return
+		}
+	}
+
 	if err := s.db.CancelActiveJobs(r.Context(), bucket, etag, "all"); err != nil {
 		log.Printf("[gateway/delete] cancel all active jobs warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
 	}
@@ -838,23 +1017,6 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.Delete(existing.ID); err == nil {
 			deletedIndex = true
 		}
-	}
-
-	gcCount := 0
-	remCount, cerr := s.db.CountByETag(bucket, etag)
-	if cerr != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to verify remaining etag references")
-		return
-	}
-	if remCount == 0 {
-		prefix := fmt.Sprintf("%s/%s/", s.cfg.DerivedPrefix, etag)
-		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
-		if derr != nil {
-			code, em := ClassifyS3Error(derr)
-			writeErr(w, code, em)
-			return
-		}
-		gcCount = del
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

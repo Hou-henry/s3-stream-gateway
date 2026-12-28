@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-security:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vod
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: vod
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vod -d vod"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Unit & PostgreSQL distributed queue tests (-race -cover)
+        env:
+          TEST_PG_DSN: postgres://vod:ci_test_password@127.0.0.1:5432/vod?sslmode=disable
+        run: go test -race -count=1 -cover -v ./...
+
+      - name: Staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          staticcheck ./...
+
+      - name: Govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Reproducible static Linux amd64 build
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/s3-stream-gateway ./cmd/gateway
+          sha256sum /tmp/s3-stream-gateway

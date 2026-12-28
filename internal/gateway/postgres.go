@@ -420,20 +420,20 @@ func (p *PGStore) ClaimNextJob(ctx context.Context, workerID string, lease time.
 	return job, err
 }
 
-func (p *PGStore) HeartbeatJob(ctx context.Context, jobID, workerID string, lease time.Duration, progress int, encodeSec float64, encoder string) (bool, error) {
+func (p *PGStore) HeartbeatJob(ctx context.Context, jobID, workerID string, attempt int, lease time.Duration, progress int, encodeSec float64, encoder string) (bool, error) {
 	leaseMs := lease.Milliseconds()
 	if leaseMs < 5000 {
 		leaseMs = 5000
 	}
 	res, err := p.db.ExecContext(ctx, `
 		UPDATE transcode_jobs
-		SET lease_until = NOW() + ($3 * INTERVAL '1 millisecond'),
-		    progress = CASE WHEN $4 > progress THEN $4 ELSE progress END,
-		    encode_sec = CASE WHEN $5 > 0 THEN $5 ELSE encode_sec END,
-		    encoder = CASE WHEN $6 != '' THEN $6 ELSE encoder END,
+		SET lease_until = NOW() + ($4 * INTERVAL '1 millisecond'),
+		    progress = CASE WHEN $5 > progress THEN $5 ELSE progress END,
+		    encode_sec = CASE WHEN $6 > 0 THEN $6 ELSE encode_sec END,
+		    encoder = CASE WHEN $7 != '' THEN $7 ELSE encoder END,
 		    updated_at = NOW()
-		WHERE id = $1 AND worker_id = $2 AND status = 'running'
-	`, jobID, workerID, leaseMs, progress, encodeSec, encoder)
+		WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+	`, jobID, workerID, attempt, leaseMs, progress, encodeSec, encoder)
 	if err != nil {
 		return false, err
 	}
@@ -441,21 +441,21 @@ func (p *PGStore) HeartbeatJob(ctx context.Context, jobID, workerID string, leas
 	return n > 0, nil
 }
 
-func (p *PGStore) CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) (bool, error) {
+func (p *PGStore) CompleteJob(ctx context.Context, jobID, workerID string, attempt int, encoder string, derivedBytes int64, encodeSec float64) (bool, error) {
 	res, err := p.db.ExecContext(ctx, `
 		UPDATE transcode_jobs
 		SET status = 'ready',
 		    progress = 100,
-		    encoder = CASE WHEN $3 != '' THEN $3 ELSE encoder END,
-		    derived_bytes = $4,
-		    encode_sec = $5,
+		    encoder = CASE WHEN $4 != '' THEN $4 ELSE encoder END,
+		    derived_bytes = $5,
+		    encode_sec = $6,
 		    error = '',
 		    active_key = NULL,
 		    cred_cipher = '',
 		    lease_until = NULL,
 		    updated_at = NOW()
-		WHERE id = $1 AND worker_id = $2 AND status = 'running'
-	`, jobID, workerID, encoder, derivedBytes, encodeSec)
+		WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+	`, jobID, workerID, attempt, encoder, derivedBytes, encodeSec)
 	if err != nil {
 		return false, err
 	}
@@ -463,15 +463,19 @@ func (p *PGStore) CompleteJob(ctx context.Context, jobID, workerID, encoder stri
 	return n > 0, nil
 }
 
-func (p *PGStore) FailJob(ctx context.Context, jobID, workerID, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (bool, error) {
+func (p *PGStore) FailJob(ctx context.Context, jobID, workerID string, attempt int, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (bool, error) {
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var attempt, maxAttempts int
-	err = tx.QueryRowContext(ctx, `SELECT attempt, max_attempts FROM transcode_jobs WHERE id = $1 AND worker_id = $2 FOR UPDATE`, jobID, workerID).Scan(&attempt, &maxAttempts)
+	var curAttempt, maxAttempts int
+	err = tx.QueryRowContext(ctx, `
+		SELECT attempt, max_attempts FROM transcode_jobs
+		WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+		FOR UPDATE
+	`, jobID, workerID, attempt).Scan(&curAttempt, &maxAttempts)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -479,7 +483,7 @@ func (p *PGStore) FailJob(ctx context.Context, jobID, workerID, encoder string, 
 		return false, err
 	}
 
-	if retryable && attempt < maxAttempts {
+	if retryable && curAttempt < maxAttempts {
 		delayMs := retryDelay.Milliseconds()
 		if delayMs < 1000 {
 			delayMs = 1000
@@ -495,8 +499,8 @@ func (p *PGStore) FailJob(ctx context.Context, jobID, workerID, encoder string, 
 			    error = $4,
 			    next_run_at = NOW() + ($5 * INTERVAL '1 millisecond'),
 			    updated_at = NOW()
-			WHERE id = $1
-		`, jobID, encoder, encodeSec, errMsg, delayMs); err != nil {
+			WHERE id = $1 AND worker_id = $6 AND attempt = $7 AND status = 'running'
+		`, jobID, encoder, encodeSec, errMsg, delayMs, workerID, attempt); err != nil {
 			return false, err
 		}
 		return true, tx.Commit()
@@ -512,8 +516,8 @@ func (p *PGStore) FailJob(ctx context.Context, jobID, workerID, encoder string, 
 		    cred_cipher = '',
 		    lease_until = NULL,
 		    updated_at = NOW()
-		WHERE id = $1
-	`, jobID, encoder, encodeSec, errMsg); err != nil {
+		WHERE id = $1 AND worker_id = $5 AND attempt = $6 AND status = 'running'
+	`, jobID, encoder, encodeSec, errMsg, workerID, attempt); err != nil {
 		return false, err
 	}
 	return false, tx.Commit()
@@ -632,6 +636,15 @@ func (p *PGStore) CancelActiveJobs(ctx context.Context, bucket, etag, mode strin
 		WHERE active_key = $1
 	`, JobActiveKey(bucket, etag, mode))
 	return err
+}
+
+func (p *PGStore) CountActiveJobsByBucket(ctx context.Context, bucket string) (int, error) {
+	var n int
+	err := p.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM transcode_jobs
+		WHERE bucket = $1 AND status IN ('queued', 'running')
+	`, bucket).Scan(&n)
+	return n, err
 }
 
 func (p *PGStore) QueueStats(ctx context.Context) (JobQueueStats, error) {

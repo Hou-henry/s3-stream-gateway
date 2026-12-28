@@ -460,7 +460,7 @@ func (d *DB) ClaimNextJob(ctx context.Context, workerID string, lease time.Durat
 	return job, tx.Commit()
 }
 
-func (d *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, lease time.Duration, progress int, encodeSec float64, encoder string) (bool, error) {
+func (d *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, attempt int, lease time.Duration, progress int, encodeSec float64, encoder string) (bool, error) {
 	now := time.Now().UTC()
 	res, err := d.db.ExecContext(ctx, `
 		UPDATE transcode_jobs
@@ -469,8 +469,8 @@ func (d *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, lease tim
 		    encode_sec = CASE WHEN ? > 0 THEN ? ELSE encode_sec END,
 		    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 		    updated_at = ?
-		WHERE id = ? AND worker_id = ? AND status = 'running'
-	`, now.Add(lease).Format(time.RFC3339Nano), progress, progress, encodeSec, encodeSec, encoder, encoder, now.Format(time.RFC3339Nano), jobID, workerID)
+		WHERE id = ? AND worker_id = ? AND attempt = ? AND status = 'running'
+	`, now.Add(lease).Format(time.RFC3339Nano), progress, progress, encodeSec, encodeSec, encoder, encoder, now.Format(time.RFC3339Nano), jobID, workerID, attempt)
 	if err != nil {
 		return false, err
 	}
@@ -478,7 +478,7 @@ func (d *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, lease tim
 	return n > 0, nil
 }
 
-func (d *DB) CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) (bool, error) {
+func (d *DB) CompleteJob(ctx context.Context, jobID, workerID string, attempt int, encoder string, derivedBytes int64, encodeSec float64) (bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := d.db.ExecContext(ctx, `
 		UPDATE transcode_jobs
@@ -486,8 +486,8 @@ func (d *DB) CompleteJob(ctx context.Context, jobID, workerID, encoder string, d
 		    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 		    derived_bytes = ?, encode_sec = ?, error = '',
 		    active_key = NULL, cred_cipher = '', lease_until = NULL, updated_at = ?
-		WHERE id = ? AND worker_id = ? AND status = 'running'
-	`, encoder, encoder, derivedBytes, encodeSec, now, jobID, workerID)
+		WHERE id = ? AND worker_id = ? AND attempt = ? AND status = 'running'
+	`, encoder, encoder, derivedBytes, encodeSec, now, jobID, workerID, attempt)
 	if err != nil {
 		return false, err
 	}
@@ -495,7 +495,7 @@ func (d *DB) CompleteJob(ctx context.Context, jobID, workerID, encoder string, d
 	return n > 0, nil
 }
 
-func (d *DB) FailJob(ctx context.Context, jobID, workerID, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (bool, error) {
+func (d *DB) FailJob(ctx context.Context, jobID, workerID string, attempt int, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (bool, error) {
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -503,8 +503,8 @@ func (d *DB) FailJob(ctx context.Context, jobID, workerID, encoder string, encod
 	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UTC()
-	var attempt, maxAttempts int
-	err = tx.QueryRowContext(ctx, `SELECT attempt, max_attempts FROM transcode_jobs WHERE id = ? AND worker_id = ? AND status = 'running'`, jobID, workerID).Scan(&attempt, &maxAttempts)
+	var curAttempt, maxAttempts int
+	err = tx.QueryRowContext(ctx, `SELECT attempt, max_attempts FROM transcode_jobs WHERE id = ? AND worker_id = ? AND attempt = ? AND status = 'running'`, jobID, workerID, attempt).Scan(&curAttempt, &maxAttempts)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -512,14 +512,14 @@ func (d *DB) FailJob(ctx context.Context, jobID, workerID, encoder string, encod
 		return false, err
 	}
 
-	if retryable && attempt < maxAttempts {
+	if retryable && curAttempt < maxAttempts {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE transcode_jobs
 			SET status = 'queued', worker_id = '', lease_until = NULL, progress = 0,
 			    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 			    encode_sec = ?, error = ?, next_run_at = ?, updated_at = ?
-			WHERE id = ? AND worker_id = ? AND status = 'running'
-		`, encoder, encoder, encodeSec, errMsg, now.Add(retryDelay).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), jobID, workerID)
+			WHERE id = ? AND worker_id = ? AND attempt = ? AND status = 'running'
+		`, encoder, encoder, encodeSec, errMsg, now.Add(retryDelay).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), jobID, workerID, attempt)
 		if err != nil {
 			return false, err
 		}
@@ -535,8 +535,8 @@ func (d *DB) FailJob(ctx context.Context, jobID, workerID, encoder string, encod
 		SET status = 'failed',
 		    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 		    encode_sec = ?, error = ?, active_key = NULL, cred_cipher = '', lease_until = NULL, updated_at = ?
-		WHERE id = ? AND worker_id = ? AND status = 'running'
-	`, encoder, encoder, encodeSec, errMsg, now.Format(time.RFC3339Nano), jobID, workerID); err != nil {
+		WHERE id = ? AND worker_id = ? AND attempt = ? AND status = 'running'
+	`, encoder, encoder, encodeSec, errMsg, now.Format(time.RFC3339Nano), jobID, workerID, attempt); err != nil {
 		return false, err
 	}
 	return false, tx.Commit()
@@ -632,6 +632,12 @@ func (d *DB) CancelActiveJobs(ctx context.Context, bucket, etag, mode string) er
 		WHERE active_key = ?
 	`, now, JobActiveKey(bucket, etag, mode))
 	return err
+}
+
+func (d *DB) CountActiveJobsByBucket(ctx context.Context, bucket string) (int, error) {
+	var n int
+	err := d.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM transcode_jobs WHERE bucket = ? AND status IN ('queued', 'running')`, bucket).Scan(&n)
+	return n, err
 }
 
 func (d *DB) QueueStats(ctx context.Context) (JobQueueStats, error) {

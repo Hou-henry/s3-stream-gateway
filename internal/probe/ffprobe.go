@@ -56,6 +56,13 @@ var textSubtitleCodecs = map[string]bool{
 	"text":     true,
 }
 
+// Restrict ffprobe/ffmpeg input protocols and container demuxers to prevent SSRF via
+// malicious HLS/concat playlists or file:// references embedded in tenant-uploaded objects.
+const (
+	AllowedInputProtocols = "http,https,tcp,tls"
+	AllowedInputFormats   = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,avi,flv,ogg,asf"
+)
+
 func ProbeURL(ctx context.Context, mediaURL, objectKey string) (*Result, error) {
 	pctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
@@ -64,6 +71,8 @@ func ProbeURL(ctx context.Context, mediaURL, objectKey string) (*Result, error) 
 		pctx,
 		"ffprobe",
 		"-v", "quiet",
+		"-protocol_whitelist", AllowedInputProtocols,
+		"-format_whitelist", AllowedInputFormats,
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",

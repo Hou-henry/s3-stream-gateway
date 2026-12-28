@@ -27,7 +27,7 @@ vrrp_instance VI_S3_STREAM_GW {
 
     authentication {
         auth_type PASS
-        auth_pass s3gw8088
+        auth_pass <CHANGE8C>
     }
 
     virtual_ipaddress {

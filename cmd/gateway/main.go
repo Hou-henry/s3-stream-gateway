@@ -34,7 +34,7 @@ func main() {
 	}
 	defer store.Close()
 
-	tokens, err := gateway.NewTokenCodecWithCompat(cfg.PlayTokenKey, cfg.LegacyTokenKey, cfg.TokenSignVersion)
+	tokens, err := gateway.NewTokenCodecFromKeyRing(cfg.TokenKeyRing, cfg.TokenSignVersion)
 	if err != nil {
 		log.Fatalf("init token codec: %v", err)
 	}
@@ -42,8 +42,8 @@ func main() {
 	s3f := gateway.NewS3Factory(cfg)
 	tc := gateway.NewTranscoder(cfg, s3f, store, tokens)
 
-	log.Printf("[gateway] starting v3.1 role=%s node=%s token_sign=%s db=%s (%s) s3=%s",
-		cfg.Role, cfg.NodeID, cfg.TokenSignVersion, store.Backend(), cfg.RedactedDatabaseURL(), s3f.ActiveEndpoint())
+	log.Printf("[gateway] starting v3.2 role=%s node=%s keys=%d token_sign=%s db=%s (%s) s3=%s",
+		cfg.Role, cfg.NodeID, len(cfg.TokenKeyRing), cfg.TokenSignVersion, store.Backend(), cfg.RedactedDatabaseURL(), s3f.ActiveEndpoint())
 
 	var httpSrv *http.Server
 	var workerHealthSrv *http.Server

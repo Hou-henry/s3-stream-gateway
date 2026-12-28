@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,8 @@ import (
 const (
 	s3ClientCacheTTL        = 5 * time.Minute
 	s3ClientCacheMaxEntries = 256
+	s3FailoverThreshold     = 3
+	s3FailbackInterval      = 60 * time.Second
 )
 
 type ObjectInfo struct {
@@ -46,10 +49,12 @@ type S3Factory struct {
 	cfg        *Config
 	httpClient *http.Client
 
-	mu             sync.RWMutex
-	activeEndpoint string
-	lastFailoverAt time.Time
-	clientCache    map[string]cachedTenantS3
+	mu                 sync.RWMutex
+	activeEndpoint     string
+	consecTransportErr int
+	lastFailoverAt     time.Time
+	lastFailbackProbe  time.Time
+	clientCache        map[string]cachedTenantS3
 }
 
 type TenantS3 struct {
@@ -101,9 +106,35 @@ func (f *S3Factory) ActiveEndpoint() string {
 
 func (f *S3Factory) Endpoints() []string { return f.cfg.S3Endpoints }
 
-// maybeFailover probes configured backup S3 endpoints when a network/transport error occurs.
-func (f *S3Factory) maybeFailover(failedEP string, err error) {
-	if err == nil || len(f.cfg.S3Endpoints) <= 1 || !isTransportError(err) {
+func (f *S3Factory) onSuccess(ep string) {
+	f.mu.Lock()
+	if f.activeEndpoint == ep {
+		f.consecTransportErr = 0
+		// Opportunistic failback to primary endpoint after cooldown
+		if len(f.cfg.S3Endpoints) > 1 && ep != f.cfg.S3Endpoints[0] && time.Since(f.lastFailbackProbe) >= s3FailbackInterval {
+			f.lastFailbackProbe = time.Now()
+			primary := f.cfg.S3Endpoints[0]
+			f.mu.Unlock()
+			if tcpReachable(primary, 1*time.Second) {
+				f.mu.Lock()
+				if f.activeEndpoint == ep {
+					log.Printf("[gateway/s3] failback internal S3 endpoint: %s -> %s", ep, primary)
+					f.activeEndpoint = primary
+					f.consecTransportErr = 0
+					f.clientCache = make(map[string]cachedTenantS3, 32)
+				}
+				f.mu.Unlock()
+			}
+			return
+		}
+	}
+	f.mu.Unlock()
+}
+
+// maybeFailover probes configured backup S3 endpoints only after N consecutive genuine backend transport errors.
+// Caller-initiated cancellations / request timeouts NEVER trigger endpoint failover.
+func (f *S3Factory) maybeFailover(ctx context.Context, failedEP string, err error) {
+	if err == nil || len(f.cfg.S3Endpoints) <= 1 || !isTransportError(ctx, err) {
 		return
 	}
 	f.mu.Lock()
@@ -111,22 +142,35 @@ func (f *S3Factory) maybeFailover(failedEP string, err error) {
 	if f.activeEndpoint != failedEP || time.Since(f.lastFailoverAt) < 3*time.Second {
 		return
 	}
+	f.consecTransportErr++
+	if f.consecTransportErr < s3FailoverThreshold {
+		return
+	}
 	for _, ep := range f.cfg.S3Endpoints {
 		if ep == failedEP {
 			continue
 		}
 		if tcpReachable(ep, 1500*time.Millisecond) {
-			log.Printf("[gateway/s3] failover internal S3 endpoint: %s -> %s", failedEP, ep)
+			log.Printf("[gateway/s3] failover internal S3 endpoint after %d transport errors: %s -> %s", f.consecTransportErr, failedEP, ep)
 			f.activeEndpoint = ep
+			f.consecTransportErr = 0
 			f.lastFailoverAt = time.Now()
 			f.clientCache = make(map[string]cachedTenantS3, 32)
+			defaultMetrics.s3Failovers.Add(1)
 			return
 		}
 	}
 }
 
-func isTransportError(err error) bool {
+func isTransportError(ctx context.Context, err error) bool {
 	if err == nil {
+		return false
+	}
+	// Never treat caller cancellation or request-scoped timeout (e.g. player seek/abort) as backend outage!
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var respErr *smithyhttp.ResponseError
@@ -137,16 +181,15 @@ func isTransportError(err error) bool {
 	if errors.As(err, &apiErr) {
 		return false
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "connection refused") ||
 		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "no such host") ||
-		strings.Contains(msg, "i/o timeout") ||
-		strings.Contains(msg, "eof")
+		strings.Contains(msg, "dial tcp")
 }
 
 func (f *S3Factory) ForCreds(_ context.Context, ak, sk string) (*TenantS3, error) {
@@ -280,9 +323,19 @@ func ClassifyS3Error(err error) (int, string) {
 	return http.StatusBadGateway, "S3 request failed"
 }
 
-func (c *TenantS3) onErr(err error) {
-	if err != nil && c.factory != nil {
-		c.factory.maybeFailover(c.endpoint, err)
+func (c *TenantS3) recordResult(ctx context.Context, op string, err error) {
+	if err == nil {
+		if c.factory != nil {
+			c.factory.onSuccess(c.endpoint)
+		}
+		return
+	}
+	if ctx == nil || ctx.Err() == nil {
+		code, _ := ClassifyS3Error(err)
+		defaultMetrics.IncS3Error(op, code)
+	}
+	if c.factory != nil {
+		c.factory.maybeFailover(ctx, c.endpoint, err)
 	}
 }
 
@@ -290,7 +343,7 @@ func (c *TenantS3) HeadBucket(ctx context.Context, bucket string) error {
 	_, err := c.internalS3.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: aws.String(bucket),
 	})
-	c.onErr(err)
+	c.recordResult(ctx, "head_bucket", err)
 	return err
 }
 
@@ -299,8 +352,8 @@ func (c *TenantS3) HeadObject(ctx context.Context, bucket, key string) (*ObjectI
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
+	c.recordResult(ctx, "head_object", err)
 	if err != nil {
-		c.onErr(err)
 		return nil, err
 	}
 	return &ObjectInfo{
@@ -317,6 +370,23 @@ func (c *TenantS3) Exists(ctx context.Context, bucket, key string) bool {
 	return err == nil
 }
 
+// CheckWritePermission verifies the caller's S3 credentials actually hold write/delete permission
+// under the derived prefix before mutating DB state or enqueuing expensive transcode jobs.
+func (c *TenantS3) CheckWritePermission(ctx context.Context, bucket, derivedPrefix string) error {
+	probeKey := fmt.Sprintf("%s/.perm-probe-%s", strings.Trim(derivedPrefix, "/"), NewRevID())
+	if _, err := c.PutObject(ctx, bucket, probeKey, "application/octet-stream", bytes.NewReader(nil), 0); err != nil {
+		return err
+	}
+	if err := c.DeleteObject(ctx, bucket, probeKey); err != nil {
+		// Put succeeded; surface delete permission denial as well
+		code, _ := ClassifyS3Error(err)
+		if code == http.StatusForbidden {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *TenantS3) GetObject(ctx context.Context, bucket, key, rangeHeader string) (*s3.GetObjectOutput, error) {
 	in := &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
@@ -326,8 +396,8 @@ func (c *TenantS3) GetObject(ctx context.Context, bucket, key, rangeHeader strin
 		in.Range = aws.String(rangeHeader)
 	}
 	out, err := c.internalS3.GetObject(ctx, in)
+	c.recordResult(ctx, "get_object", err)
 	if err != nil {
-		c.onErr(err)
 		return nil, err
 	}
 	return out, nil
@@ -346,8 +416,8 @@ func (c *TenantS3) PutObject(ctx context.Context, bucket, key, contentType strin
 		in.ContentLength = aws.Int64(size)
 	}
 	res, err := c.internalS3.PutObject(ctx, in)
+	c.recordResult(ctx, "put_object", err)
 	if err != nil {
-		c.onErr(err)
 		return "", err
 	}
 	return CleanETag(aws.ToString(res.ETag)), nil
@@ -367,6 +437,31 @@ func (c *TenantS3) PutFile(ctx context.Context, bucket, key, contentType, filePa
 	return err
 }
 
+// ListSubDirs performs a single Delimiter="/" listing to discover version subdirectories without paginating thousands of segments.
+func (c *TenantS3) ListSubDirs(ctx context.Context, bucket, prefix string) (subDirs []string, rootKeys []string, err error) {
+	res, err := c.internalS3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:    aws.String(bucket),
+		Prefix:    aws.String(prefix),
+		Delimiter: aws.String("/"),
+		MaxKeys:   aws.Int32(200),
+	})
+	c.recordResult(ctx, "list_subdirs", err)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, cp := range res.CommonPrefixes {
+		if p := aws.ToString(cp.Prefix); p != "" {
+			subDirs = append(subDirs, p)
+		}
+	}
+	for _, obj := range res.Contents {
+		if k := aws.ToString(obj.Key); k != "" {
+			rootKeys = append(rootKeys, k)
+		}
+	}
+	return subDirs, rootKeys, nil
+}
+
 func (c *TenantS3) ListObjects(ctx context.Context, bucket, prefix string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
 	paginator := s3.NewListObjectsV2Paginator(c.internalS3, &s3.ListObjectsV2Input{
@@ -375,8 +470,8 @@ func (c *TenantS3) ListObjects(ctx context.Context, bucket, prefix string) ([]Ob
 	})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
+		c.recordResult(ctx, "list_objects", err)
 		if err != nil {
-			c.onErr(err)
 			return nil, err
 		}
 		for _, obj := range page.Contents {
@@ -396,7 +491,7 @@ func (c *TenantS3) DeleteObject(ctx context.Context, bucket, key string) error {
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
-	c.onErr(err)
+	c.recordResult(ctx, "delete_object", err)
 	return err
 }
 
@@ -420,13 +515,21 @@ func (c *TenantS3) DeletePrefix(ctx context.Context, bucket, prefix string) (int
 			Delete: &types.Delete{Objects: batch, Quiet: aws.Bool(true)},
 		})
 		if err != nil {
+			c.recordResult(ctx, "delete_objects", err)
+			var lastErr error
 			for _, o := range objs[i:end] {
 				if derr := c.DeleteObject(ctx, bucket, o.Key); derr == nil {
 					deleted++
+				} else {
+					lastErr = derr
 				}
+			}
+			if lastErr != nil && deleted == 0 {
+				return 0, lastErr
 			}
 			continue
 		}
+		c.recordResult(ctx, "delete_objects", nil)
 		deleted += len(batch)
 	}
 	return deleted, nil
