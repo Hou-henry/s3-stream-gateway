@@ -8,14 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"time"
+)
+
+const (
+	maxTokenEncodedLen = 4096
+	tokenVersionPrefix = "v2."
 )
 
 var (
 	ErrInvalidToken = errors.New("invalid play token")
 	ErrExpiredToken = errors.New("play token expired")
 
-	jobCredAAD = []byte("s3gw-job-cred-v1")
+	playTokenAAD = []byte("s3gw-play-token-v2")
+	jobCredAAD   = []byte("s3gw-job-cred-v2")
 )
 
 type PlayTokenPayload struct {
@@ -27,7 +34,8 @@ type PlayTokenPayload struct {
 }
 
 // JobCredPayload holds ephemeral encrypted S3 credentials for async worker execution.
-// Sealed with distinct AAD so a job credential cipher can never be used as a play token and vice versa.
+// Sealed with an independent HKDF-derived subkey and distinct AAD so a job credential cipher
+// can never be opened as a play token and vice versa.
 type JobCredPayload struct {
 	AK     string `json:"a"`
 	SK     string `json:"s"`
@@ -36,44 +44,68 @@ type JobCredPayload struct {
 }
 
 type TokenCodec struct {
-	aead cipher.AEAD
+	playAEAD cipher.AEAD
+	credAEAD cipher.AEAD
 }
 
-func NewTokenCodec(key [32]byte) (*TokenCodec, error) {
-	block, err := aes.NewCipher(key[:])
+func NewTokenCodec(masterKey [32]byte) (*TokenCodec, error) {
+	playSubKey := hkdfSHA25632(masterKey[:], []byte("s3gw-subkey-salt-v2"), []byte("play-token-aes256gcm"))
+	credSubKey := hkdfSHA25632(masterKey[:], []byte("s3gw-subkey-salt-v2"), []byte("job-cred-aes256gcm"))
+
+	playBlock, err := aes.NewCipher(playSubKey[:])
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	playAEAD, err := cipher.NewGCM(playBlock)
 	if err != nil {
 		return nil, err
 	}
-	return &TokenCodec{aead: aead}, nil
+
+	credBlock, err := aes.NewCipher(credSubKey[:])
+	if err != nil {
+		return nil, err
+	}
+	credAEAD, err := cipher.NewGCM(credBlock)
+	if err != nil {
+		return nil, err
+	}
+
+	return &TokenCodec{
+		playAEAD: playAEAD,
+		credAEAD: credAEAD,
+	}, nil
 }
 
-func (tc *TokenCodec) sealWithAAD(v any, aad []byte) (string, error) {
+func sealWithAEAD(aead cipher.AEAD, v any, aad []byte) (string, error) {
 	plain, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}
-	nonce := make([]byte, tc.aead.NonceSize())
+	nonce := make([]byte, aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	sealed := tc.aead.Seal(nonce, nonce, plain, aad)
-	return base64.RawURLEncoding.EncodeToString(sealed), nil
+	sealed := aead.Seal(nonce, nonce, plain, aad)
+	return tokenVersionPrefix + base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
-func (tc *TokenCodec) openWithAAD(token string, aad []byte, out any) error {
-	raw, err := base64.RawURLEncoding.DecodeString(token)
+func openWithAEAD(aead cipher.AEAD, token string, aad []byte, out any) error {
+	if len(token) == 0 || len(token) > maxTokenEncodedLen {
+		return ErrInvalidToken
+	}
+	encoded, ok := strings.CutPrefix(token, tokenVersionPrefix)
+	if !ok || len(encoded) == 0 {
+		return ErrInvalidToken
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return ErrInvalidToken
 	}
-	ns := tc.aead.NonceSize()
+	ns := aead.NonceSize()
 	if len(raw) <= ns {
 		return ErrInvalidToken
 	}
-	plain, err := tc.aead.Open(nil, raw[:ns], raw[ns:], aad)
+	plain, err := aead.Open(nil, raw[:ns], raw[ns:], aad)
 	if err != nil {
 		return ErrInvalidToken
 	}
@@ -84,12 +116,12 @@ func (tc *TokenCodec) openWithAAD(token string, aad []byte, out any) error {
 }
 
 func (tc *TokenCodec) Seal(p PlayTokenPayload) (string, error) {
-	return tc.sealWithAAD(p, nil)
+	return sealWithAEAD(tc.playAEAD, p, playTokenAAD)
 }
 
 func (tc *TokenCodec) Open(token string) (*PlayTokenPayload, error) {
 	var p PlayTokenPayload
-	if err := tc.openWithAAD(token, nil, &p); err != nil {
+	if err := openWithAEAD(tc.playAEAD, token, playTokenAAD, &p); err != nil {
 		return nil, err
 	}
 	if p.AK == "" || p.SK == "" || p.Bucket == "" || p.ETag == "" {
@@ -102,12 +134,12 @@ func (tc *TokenCodec) Open(token string) (*PlayTokenPayload, error) {
 }
 
 func (tc *TokenCodec) SealJobCred(p JobCredPayload) (string, error) {
-	return tc.sealWithAAD(p, jobCredAAD)
+	return sealWithAEAD(tc.credAEAD, p, jobCredAAD)
 }
 
 func (tc *TokenCodec) OpenJobCred(cipherText string) (*JobCredPayload, error) {
 	var p JobCredPayload
-	if err := tc.openWithAAD(cipherText, jobCredAAD, &p); err != nil {
+	if err := openWithAEAD(tc.credAEAD, cipherText, jobCredAAD, &p); err != nil {
 		return nil, err
 	}
 	if p.AK == "" || p.SK == "" || p.Bucket == "" {

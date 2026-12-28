@@ -1,4 +1,4 @@
-# S3 Stream Gateway (v3.0 HA)
+# S3 Stream Gateway (v3.1 HA)
 
 面向 **多租户 SeaweedFS S3 生产集群** 的高可用、可横向扩展流媒体伴生网关（零 CGO 单二进制、零 Redis、零 MQ、零控制台改造）。
 
@@ -12,16 +12,16 @@
 - **高可用与横向扩展（零 Redis / 零 MQ）**：
   - 复用现有高可用 **PostgreSQL**（仅 3 张极简表：`media_items`、`watch_progress`、`transcode_jobs`）同时承载媒体元数据与分布式任务队列。
   - **并发防重**：`transcode_jobs` 局部唯一索引 `active_key` 从数据库内核层面保证同一 `(bucket, etag, mode)` 最多 1 条活跃任务。
-  - **心跳租约 + Fencing 防脑裂**：Worker 每 10s 续期租约（默认 45s），失联自动由其它健康 Worker 接管重跑；失去租约或被取消的旧 Worker 立即中止 `ffmpeg`。
-  - **零中断滚动发版**：API 节点 LB 摘流滚动升级；Worker 收到 `SIGTERM` 立即停止抢新单，等待手头 `ffmpeg` 跑完再优雅退出。
-  - **任务凭据零明文落盘**：入队时采用独立 AAD 的 **AES-256-GCM** 短效加密 `AK/SK` 写入 `cred_cipher`，Worker 内存解密执行，**任务完结瞬间置空擦除**。
+  - **心跳租约 + Fencing 防脑裂**：Worker 每 10s 续期租约（默认 45s），心跳持续 DB 失联超租约时自动熔断自停，`CompleteJob` 强校验 `RowsAffected`，防止失锁覆盖；宕机后由其它健康 Worker 自动接管重跑。
+  - **零中断滚动发版与版本化原子发布**：API 节点 LB 摘流滚动升级；Worker 收到 `SIGTERM` 立即停止抢新单，等待手头 `ffmpeg` 跑完再优雅退出（单任务执行超时 `JOB_EXEC_TIMEOUT=4h` 与 `DRAIN_TIMEOUT=30m` 解耦）；每次转码写入独立版本子目录 `{mode}/{rev}/`，先传分片后传清单，切换 DB 指向后再删旧版，杜绝半成品与缓存冲突。
+  - **加密隔离与安全边界**：主密钥强制 ≥32 字符并经 **HKDF-SHA256** 派生独立子密钥（播放令牌与任务凭据子密钥 + AAD 双重隔离）；任务完结瞬间 `cred_cipher` 置空擦除；数据面严格扩展名白名单 + 强制 MIME + `nosniff` + `CSP: sandbox` 防存储型 XSS；请求体 64KB 限流与全局 panic 恢复。
 - **多编码共存 + 自由分辨率选择**：
   - 支持 **`h264`**、**`h265`**（省 ~35% 码率 + RFC 6381 `hvc1.1.6.L120.90`）与 **`remux`**（无损封装，仅原画）分目录共存（`cmaf/`、`cmaf_h265/`、`cmaf_remux/`）。
   - 支持自由选择 **`{original(原画), 1080p, 720p, 360p}`** 任意 1~4 档，自动防上采样与去重。
   - `POST /api/play` 由业务方直接指定 `codec: {h264, h265, remux}`（省略时有转码优先、否则原画直通）。
 - **双路径数据面**：
   - **原画直通（`direct_url`）**：终端持短期 S3 Presigned GET 直连 SeaweedFS `:8333`（HTTP 206，不过网关）。
-  - **CMAF 流（`dash_url` / `hls_url`）**：无状态 AES-256-GCM 令牌 `/api/p/{token}/*` 经任意网关节点代理拉流，全节点互认、AK/SK 吊销秒失效、1 年 `immutable` 强缓存。
+  - **CMAF 流（`dash_url` / `hls_url`）**：无状态 AES-256-GCM 令牌 `/api/p/{token}/*` 经任意网关节点代理拉流，全节点互认、AK/SK 吊销秒失效；不可变分片（`.m4s/.jpg/.vtt`）1 年 `immutable` 强缓存（版本化子目录防冲突），清单（`.mpd/.m3u8`）`max-age=300`。
 - **内置离线文档与分接口调试台**：`/docs`（内置本地 `shaka-player.compiled.js`、6 个接口独立 Tab 配置与独立响应面板、多编码卡片含 `worker_id`、清晰度 ABR/锁档试播）与 `/openapi.json`。
 
 ---

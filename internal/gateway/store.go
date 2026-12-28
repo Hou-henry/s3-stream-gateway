@@ -22,6 +22,7 @@ type StreamState struct {
 	Mode         string      `json:"mode"` // remux, h264, h265
 	Status       string      `json:"status"`
 	Progress     int         `json:"progress"`
+	Rev          string      `json:"rev,omitempty"` // immutable revision subdir (e.g. r_a1b2c3d4e5f6); empty = legacy unversioned layout
 	Encoder      string      `json:"encoder,omitempty"`
 	WorkerID     string      `json:"worker_id,omitempty"`
 	Resolutions  []string    `json:"resolutions,omitempty"`
@@ -118,7 +119,7 @@ type Store interface {
 	EnqueueJob(ctx context.Context, job *TranscodeJobRecord) (enqueued bool, existing *TranscodeJobRecord, err error)
 	ClaimNextJob(ctx context.Context, workerID string, lease time.Duration) (*TranscodeJobRecord, error)
 	HeartbeatJob(ctx context.Context, jobID, workerID string, lease time.Duration, progress int, encodeSec float64, encoder string) (stillOwned bool, err error)
-	CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) error
+	CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) (completed bool, err error)
 	FailJob(ctx context.Context, jobID, workerID, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (requeued bool, err error)
 	ReclaimExpiredJobs(ctx context.Context) (requeued int, failed int, err error)
 	CancelActiveJobs(ctx context.Context, bucket, etag, mode string) error
@@ -141,6 +142,27 @@ func NewJobID() string {
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
 	return "job_" + hex.EncodeToString(b)
+}
+
+func NewRevID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return "r_" + hex.EncodeToString(b)
+}
+
+// StreamSubPath returns the relative derived path for a codec mode and optional immutable revision.
+func StreamSubPath(mode, rev string) string {
+	base := ModeSubDir(mode)
+	rev = strings.Trim(strings.TrimSpace(rev), "/")
+	if rev == "" {
+		return base
+	}
+	return base + "/" + rev
+}
+
+func sanitizeLogValue(s string) string {
+	r := strings.NewReplacer("\r", "\\r", "\n", "\\n", "\t", "\\t")
+	return r.Replace(s)
 }
 
 func JobActiveKey(bucket, etag, mode string) string {

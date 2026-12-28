@@ -1,4 +1,4 @@
-# S3 Stream Gateway (v3.0 HA) 技术架构与现有 S3 嫁接指南
+# S3 Stream Gateway (v3.1 HA) 技术架构与现有 S3 嫁接指南
 
 > 本文档面向平台架构师、运维工程师与业务接入研发，系统介绍 **S3 Stream Gateway** 的底层技术栈与全部依赖、高可用解耦架构、核心业务与容灾流程，以及如何以**零数据迁移、零控制台改造、零 Redis/MQ 依赖**的方式将其嫁接到任意现有标准 S3 对象存储集群上。
 
@@ -32,7 +32,7 @@
 
 | Go 模块 | 版本 | 承担职责 | 工程细节 |
 | :--- | :--- | :--- | :--- |
-| `github.com/aws/aws-sdk-go-v2`（含 `config`、`credentials`、`service/s3`、`smithy-go`） | `v1.36.3` / `s3 v1.78.2` / `smithy-go v1.22.2` | 标准 S3 客户端与 SigV4 预签名 | 复用全局 `http.Transport` 连接池（`MaxIdleConns=128`），按请求构造轻量租户客户端；关闭默认强制校验和（`WhenRequired`）以确保 SeaweedFS / MinIO / Ceph 完全兼容 |
+| `github.com/aws/aws-sdk-go-v2`（含 `credentials`、`service/s3`、`smithy-go`） | `v1.36.3` / `s3 v1.78.2` / `smithy-go v1.22.2` | 标准 S3 客户端与 SigV4 预签名 | 复用全局 `http.Transport` 连接池（`MaxIdleConns=128`、`ResponseHeaderTimeout=30s`），内存中直接构造并按凭证哈希短缓存客户端（零磁盘配置读取）；支持启动探活与运行期传输异常切备；关闭默认强制校验和（`WhenRequired`）以确保 SeaweedFS / MinIO / Ceph 完全兼容 |
 | `github.com/jackc/pgx/v5`（`stdlib` 驱动） | `v5.7.2` | 生产高可用 PostgreSQL 驱动 | 通过 `database/sql` 标准接口接入（`MaxOpenConns=25`、`MaxIdleConns=10`），支撑 `FOR UPDATE SKIP LOCKED` 原子抢单、行锁合并与租约续期 |
 | `modernc.org/sqlite` | `v1.36.1` | 单机开发/测试模式嵌入式数据库 | 纯 Go 转译版 SQLite（开启 WAL 模式），让 `--role=all` 模式零外部数据库即可秒启验证 |
 
@@ -129,16 +129,16 @@ flowchart TB
 2. **CMAF 自适应码率路径（`dash_url` / `hls_url`，经无状态网关代理）**：
    - DASH/HLS 播放需要连续请求几十至上千个相对路径分片（`manifest.mpd` → `init-stream0.m4s` → `chunk-stream0-00001.m4s`），而 S3 原生 Presigned URL 仅能签单个对象，无法覆盖整个相对路径树。
    - 网关签发无状态令牌路径 `/api/p/{token}/cmaf/manifest.mpd`（或 `cmaf_h265/`、`cmaf_remux/`），播放器自动以同前缀解析后续所有 `.m4s` 分片、`.vtt` 字幕与 `thumb.jpg` 封面；任意 API 节点解密令牌后直接用租户凭据向内网 S3 发起 `GetObject`（透传 `Range` 头）并流式转发给播放器。
-   - 对不可变分片（`.m4s`、`.jpg`、`.vtt`）下发 `Cache-Control: public, max-age=31536000, immutable`（因路径含源视频 `etag`，源变即路径变），天然友好接入 CDN 与浏览器强缓存。
+   - 对不可变分片（`.m4s`、`.jpg`、`.vtt`）下发 `Cache-Control: public, max-age=31536000, immutable`（配合每次转码生成的独立版本子目录 `{rev}`，重编换档位零缓存冲突），对清单（`.mpd`、`.m3u8`）下发 `Cache-Control: public, max-age=300`；数据面强制后缀白名单 + 网关 MIME + `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox` 彻底阻断存储型 XSS。
 
-### 3.4 域分离 AES-256-GCM 安全模型（[token.go](../internal/gateway/token.go)）
+### 3.4 HKDF-SHA256 独立子密钥 + AAD 域分离 AES-256-GCM 安全模型（[token.go](../internal/gateway/token.go)）
 
-全集群共享一把 `PLAY_TOKEN_SECRET`（经 `SHA-256` 派生为 32 字节对称密钥），通过 **GCM AAD（附加认证数据）域分离** 严格隔离两类密文，杜绝跨场景重放：
+全集群共享一把强制 **≥32 字符**的 `PLAY_TOKEN_SECRET`，经标准 **RFC 5869 HKDF-SHA256** 先派生主密钥，再分别派生两把相互独立的 256-bit AES 子密钥，并叠加不同的 **GCM AAD** 与 `v2.` 版本前缀，实现双层加密隔离：
 
-| 密文用途 | 结构与字段 | GCM AAD | 生命周期与安全特性 |
+| 密文用途 | 结构与字段 | 子密钥与 GCM AAD | 生命周期与安全特性 |
 | :--- | :--- | :--- | :--- |
-| **播放令牌**（`PlayTokenPayload`） | `{a: AK, s: SK, b: Bucket, e: ETag, x: Exp}` | `nil`（默认域） | 默认 2 小时（`S3_PRESIGN_TTL`）；Base64URL 编码带随机 96-bit Nonce + 128-bit 认证标签，**篡改任一字节立即 `401`**；路径锁死在 `{bucket}/.stream-media/{etag}/` 内且防 `..` 穿越；租户 S3 AK/SK 一旦吊销，底层 S3 秒级返回 `403` |
-| **转码任务凭据**（`JobCredPayload`） | `{a: AK, s: SK, b: Bucket, x: Exp}` | `"s3gw-job-cred-v1"` | 默认 6 小时（`JOB_CRED_TTL`）；写入 `transcode_jobs.cred_cipher` 列，**数据库零明文 AK/SK**；且因 AAD 不同，即使有人窃取 `cred_cipher` 也**绝对无法**拼进 `/api/p/{token}/*` 使用；任务完成、最终失败或被取消瞬间，SQL 立即执行 `cred_cipher = ''` 彻底擦除 |
+| **播放令牌**（`PlayTokenPayload`） | `v2.` + `{a: AK, s: SK, b: Bucket, e: ETag, x: Exp}` | `play-token-aes256gcm` / `"s3gw-play-token-v2"` | 默认 2 小时（`S3_PRESIGN_TTL`），长度限制 ≤4096B；带随机 96-bit Nonce + 128-bit 认证标签，**篡改任一字节立即 `401`**；路径锁死在 `{bucket}/.stream-media/{etag}/` 内且仅放行音视频/字幕/封面后缀；租户 S3 AK/SK 一旦吊销，底层 S3 秒级返回 `403` |
+| **转码任务凭据**（`JobCredPayload`） | `v2.` + `{a: AK, s: SK, b: Bucket, x: Exp}` | `job-cred-aes256gcm` / `"s3gw-job-cred-v2"` | 默认 6 小时（`JOB_CRED_TTL`）；写入 `transcode_jobs.cred_cipher` 列，**数据库零明文 AK/SK**；因独立子密钥 + 不同 AAD，密文绝不可跨场景重放；任务完成、最终失败或被取消瞬间，SQL 立即执行 `cred_cipher = ''` 彻底擦除 |
 
 ### 3.5 数据库模型（仅 3 张极简表，启动自动初始化）
 
@@ -208,12 +208,13 @@ erDiagram
         ├── subs/
         │   └── sub_0.vtt                       # 自动抽取的 WebVTT 字幕轨
         ├── cmaf/                               # H.264 (AVC) 多码率 CMAF 产物
-        │   ├── init-stream0.m4s                # 初始化分片 (视频/音频)
-        │   ├── chunk-stream0-00001.m4s         # 2s fMP4 媒体分片 (DASH & HLS 共用一份存储!)
-        │   ├── manifest.mpd                    # MPEG-DASH 清单 (最后上传，标志原子就绪)
-        │   └── master.m3u8                     # HLS 主清单 + 分清晰度 m3u8
-        ├── cmaf_h265/                          # H.265 (HEVC, -tag:v hvc1, 省 ~35% 码率)
-        └── cmaf_remux/                         # 无损重封装 (仅原画，零转码损耗，毫秒~秒级完成)
+        │   └── r_<rev>/                        # 不可变版本子目录：蓝绿原子发布 + 零 immutable 缓存冲突
+        │       ├── init-stream0.m4s            # 初始化分片 (视频/音频)
+        │       ├── chunk-stream0-00001.m4s     # 2s fMP4 媒体分片 (DASH & HLS 共用一份存储!)
+        │       ├── manifest.mpd                # MPEG-DASH 清单 (最后上传，标志原子就绪)
+        │       └── master.m3u8                 # HLS 主清单 + 分清晰度 m3u8
+        ├── cmaf_h265/r_<rev>/                  # H.265 (HEVC, -tag:v hvc1, 省 ~35% 码率)
+        └── cmaf_remux/r_<rev>/                 # 无损重封装 (仅原画，零转码损耗，毫秒~秒级完成)
 ```
 
 ---
@@ -412,7 +413,7 @@ EOF
 
 2. **部署无状态 API 节点（2~N 台，低配 2C/4G 即可扛高并发）**：
    - 使用 [s3-stream-gateway-api.service](../deploy/s3-stream-gateway-api.service) 启动 `--role=api`，配置 `DATABASE_URL`、`PLAY_TOKEN_SECRET`、`PUBLIC_BASE_URL`、`S3_ENDPOINTS`、`S3_PUBLIC_ENDPOINT`。
-   - 将 API 节点挂入现有企业 SLB / Ingress 或 Nginx LB（参考 [s3-stream-gateway-lb.conf](../deploy/nginx-ha/s3-stream-gateway-lb.conf)），健康检查指向 `GET /api/health`（期望 HTTP `200`），务必关闭 `proxy_buffering`。
+   - 将 API 节点挂入现有企业 SLB / Ingress（配置主动探活 `GET /api/health` 期望 HTTP `200`）或开源 Nginx LB（参考 [s3-stream-gateway-lb.conf](../deploy/nginx-ha/s3-stream-gateway-lb.conf)，采用被动 `max_fails` + `proxy_next_upstream` 摘流；Keepalived 探活本机 `:8088/nginx-stream-health`），务必关闭 `proxy_buffering`。
 
 3. **部署弹性转码 Worker 节点（2~16 台，可与存储/计算节点混部限核）**：
    - 使用 [s3-stream-gateway-worker.service](../deploy/s3-stream-gateway-worker.service) 启动 `--role=worker`。

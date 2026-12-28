@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+const minExplicitSecretLen = 32
 
 type Config struct {
 	Role                 string // all | api | worker
@@ -29,6 +32,7 @@ type Config struct {
 	S3PresignTTL         time.Duration
 	DerivedPrefix        string
 	TranscodeConcurrency int
+	ThumbConcurrency     int
 	FFmpegThreads        int
 	TranscodeTmpDir      string
 	JobLeaseDuration     time.Duration
@@ -36,7 +40,11 @@ type Config struct {
 	JobPollInterval      time.Duration
 	JobMaxAttempts       int
 	JobCredTTL           time.Duration
+	JobExecTimeout       time.Duration
 	DrainTimeout         time.Duration
+	DocsDisabled         bool
+	HealthExposeDetails  bool
+	CORSAllowedOrigins   []string
 	PlayTokenKey         [32]byte
 	HasExplicitTokenKey  bool
 }
@@ -92,9 +100,14 @@ func LoadConfig(roleOverride string) (*Config, error) {
 	if jobCredTTL < 10*time.Minute {
 		jobCredTTL = 10 * time.Minute
 	}
+	jobExecTimeout := getEnvDuration("JOB_EXEC_TIMEOUT", 4*time.Hour)
+	if jobExecTimeout < 5*time.Minute {
+		jobExecTimeout = 5 * time.Minute
+	}
 	drainTimeout := getEnvDuration("DRAIN_TIMEOUT", 30*time.Minute)
 
 	concurrency := getEnvInt("TRANSCODE_CONCURRENCY", 2, 1)
+	thumbConc := getEnvInt("THUMB_CONCURRENCY", 2, 1)
 	threads := getEnvInt("FFMPEG_THREADS", 6, 1)
 	maxAttempts := getEnvInt("JOB_MAX_ATTEMPTS", 3, 1)
 
@@ -121,7 +134,25 @@ func LoadConfig(roleOverride string) (*Config, error) {
 	if envSecret == "" && (role == "api" || role == "worker") {
 		return nil, fmt.Errorf("PLAY_TOKEN_SECRET must be explicitly configured and identical across all nodes when GATEWAY_ROLE=%s", role)
 	}
-	key := loadOrGenerateTokenKey(dataDir, envSecret)
+	if envSecret != "" && len(envSecret) < minExplicitSecretLen {
+		return nil, fmt.Errorf("PLAY_TOKEN_SECRET is too short (%d chars); must be at least %d random characters (e.g. openssl rand -hex 32)", len(envSecret), minExplicitSecretLen)
+	}
+	key, err := loadOrGenerateTokenKey(dataDir, envSecret)
+	if err != nil {
+		return nil, err
+	}
+
+	corsRaw := getEnv("CORS_ALLOWED_ORIGINS", "*")
+	var corsOrigins []string
+	for _, o := range strings.Split(corsRaw, ",") {
+		o = strings.TrimSpace(o)
+		if o != "" {
+			corsOrigins = append(corsOrigins, o)
+		}
+	}
+	if len(corsOrigins) == 0 {
+		corsOrigins = []string{"*"}
+	}
 
 	nodeID := strings.TrimSpace(getEnv("NODE_ID", getEnv("WORKER_ID", "")))
 	if nodeID == "" {
@@ -147,6 +178,7 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		S3PresignTTL:         ttl,
 		DerivedPrefix:        derivedPrefix,
 		TranscodeConcurrency: concurrency,
+		ThumbConcurrency:     thumbConc,
 		FFmpegThreads:        threads,
 		TranscodeTmpDir:      tmpDir,
 		JobLeaseDuration:     leaseDur,
@@ -154,7 +186,11 @@ func LoadConfig(roleOverride string) (*Config, error) {
 		JobPollInterval:      pollInterval,
 		JobMaxAttempts:       maxAttempts,
 		JobCredTTL:           jobCredTTL,
+		JobExecTimeout:       jobExecTimeout,
 		DrainTimeout:         drainTimeout,
+		DocsDisabled:         !getEnvBool("DOCS_ENABLED", true),
+		HealthExposeDetails:  getEnvBool("HEALTH_EXPOSE_DETAILS", false),
+		CORSAllowedOrigins:   corsOrigins,
 		PlayTokenKey:         key,
 		HasExplicitTokenKey:  envSecret != "",
 	}, nil
@@ -179,23 +215,71 @@ func (c *Config) RedactedDatabaseURL() string {
 	return u.String()
 }
 
-func loadOrGenerateTokenKey(dataDir, envSecret string) [32]byte {
-	if envSecret != "" {
-		return sha256.Sum256([]byte(envSecret))
+// hkdfSHA25632 implements RFC 5869 HKDF-SHA256 for a single 32-byte output key block using only stdlib crypto.
+func hkdfSHA25632(ikm, salt, info []byte) [32]byte {
+	if len(salt) == 0 {
+		salt = make([]byte, sha256.Size)
 	}
-	_ = os.MkdirAll(dataDir, 0o755)
+	// Extract: PRK = HMAC-Hash(salt, IKM)
+	extract := hmac.New(sha256.New, salt)
+	extract.Write(ikm)
+	prk := extract.Sum(nil)
+
+	// Expand (L = 32 = HashLen, N = 1): T(1) = HMAC-Hash(PRK, info || 0x01)
+	expand := hmac.New(sha256.New, prk)
+	expand.Write(info)
+	expand.Write([]byte{0x01})
+	var out [32]byte
+	copy(out[:], expand.Sum(nil))
+	return out
+}
+
+func deriveMasterKey(secret string) [32]byte {
+	return hkdfSHA25632([]byte(secret), []byte("s3-stream-gateway-salt-v2"), []byte("s3gw-master-key-v2"))
+}
+
+func loadOrGenerateTokenKey(dataDir, envSecret string) ([32]byte, error) {
+	if envSecret != "" {
+		return deriveMasterKey(envSecret), nil
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return [32]byte{}, fmt.Errorf("create data dir: %w", err)
+	}
 	secretFile := filepath.Join(dataDir, ".play_token_secret")
 	if raw, err := os.ReadFile(secretFile); err == nil {
 		s := strings.TrimSpace(string(raw))
-		if len(s) >= 32 {
-			return sha256.Sum256([]byte(s))
+		if len(s) >= minExplicitSecretLen {
+			return deriveMasterKey(s), nil
+		}
+		return [32]byte{}, fmt.Errorf("existing %s is corrupt or shorter than %d chars; remove it or set PLAY_TOKEN_SECRET", secretFile, minExplicitSecretLen)
+	}
+
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return [32]byte{}, fmt.Errorf("generate play token secret: %w", err)
+	}
+	hexKey := hex.EncodeToString(buf)
+
+	// Atomic create with O_CREATE|O_EXCL so concurrent single-node startups never race or overwrite
+	f, err := os.OpenFile(secretFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		_, werr := f.WriteString(hexKey + "\n")
+		cerr := f.Close()
+		if werr != nil || cerr != nil {
+			_ = os.Remove(secretFile)
+			return [32]byte{}, fmt.Errorf("write %s: %v", secretFile, werr)
+		}
+		return deriveMasterKey(hexKey), nil
+	}
+	if os.IsExist(err) {
+		if raw, rerr := os.ReadFile(secretFile); rerr == nil {
+			s := strings.TrimSpace(string(raw))
+			if len(s) >= minExplicitSecretLen {
+				return deriveMasterKey(s), nil
+			}
 		}
 	}
-	buf := make([]byte, 32)
-	_, _ = rand.Read(buf)
-	hexKey := hex.EncodeToString(buf)
-	_ = os.WriteFile(secretFile, []byte(hexKey+"\n"), 0o600)
-	return sha256.Sum256([]byte(hexKey))
+	return deriveMasterKey(hexKey), nil
 }
 
 func loadDotEnv(path string) {

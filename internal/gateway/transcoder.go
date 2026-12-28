@@ -547,7 +547,7 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 	defer t.activeJobs.Add(-1)
 
 	log.Printf("[gateway/wk#%d node=%s] claimed job=%s attempt=%d/%d mode=%s resolutions=%v bucket=%s key=%s",
-		slot, t.cfg.NodeID, job.ID, job.Attempt, job.MaxAttempts, job.Mode, job.Resolutions, job.Bucket, job.ObjectKey)
+		slot, t.cfg.NodeID, job.ID, job.Attempt, job.MaxAttempts, job.Mode, job.Resolutions, sanitizeLogValue(job.Bucket), sanitizeLogValue(job.ObjectKey))
 
 	// Decrypt ephemeral credentials strictly in memory
 	creds, credErr := t.tokens.OpenJobCred(job.CredCipher)
@@ -571,22 +571,32 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 			ETag:      job.ETag,
 		}
 	}
-
-	// Graceful drain: use an independent context bounded by DrainTimeout so SIGTERM finishes this job cleanly.
-	drainBound := t.cfg.DrainTimeout
-	if drainBound <= 0 {
-		drainBound = 30 * time.Minute
+	oldRev := ""
+	hadPrevReady := false
+	if media.Streams != nil {
+		if prev, ok := media.Streams[job.Mode]; ok {
+			oldRev = prev.Rev
+			hadPrevReady = prev.Status == "ready" || prev.Rev != ""
+		}
 	}
-	jobCtx, cancelJob := context.WithTimeout(context.Background(), drainBound)
+
+	// Independent job execution timeout (decoupled from SIGTERM DrainTimeout so long videos can complete)
+	execBound := t.cfg.JobExecTimeout
+	if execBound <= 0 {
+		execBound = 4 * time.Hour
+	}
+	jobCtx, cancelJob := context.WithTimeout(context.Background(), execBound)
 	defer cancelJob()
 
 	var (
-		progMu      sync.Mutex
-		curProgress = 1
-		curEncSec   = 0.0
-		curEncoder  = t.encoders[job.Mode]
-		fencedOut   atomic.Bool
+		progMu          sync.Mutex
+		curProgress     = 1
+		curEncSec       = 0.0
+		curEncoder      = t.encoders[job.Mode]
+		fencedOut       atomic.Bool
+		lastHeartbeatOK atomic.Int64
 	)
+	lastHeartbeatOK.Store(time.Now().UnixNano())
 	if job.Mode == "remux" {
 		curEncoder = "copy (remux)"
 	}
@@ -611,6 +621,12 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 				hcancel()
 				if herr != nil {
 					log.Printf("[gateway/wk#%d] heartbeat error job=%s: %v", slot, job.ID, herr)
+					if time.Since(time.Unix(0, lastHeartbeatOK.Load())) >= t.cfg.JobLeaseDuration {
+						log.Printf("[gateway/wk#%d] HEARTBEAT LOST > lease (%s) job=%s; self-fencing and aborting ffmpeg", slot, t.cfg.JobLeaseDuration, job.ID)
+						fencedOut.Store(true)
+						cancelJob()
+						return
+					}
 					continue
 				}
 				if !owned {
@@ -619,6 +635,7 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 					cancelJob()
 					return
 				}
+				lastHeartbeatOK.Store(time.Now().UnixNano())
 			}
 		}
 	}()
@@ -638,6 +655,7 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 			Mode:        job.Mode,
 			Status:      "running",
 			Progress:    pct,
+			Rev:         oldRev,
 			Encoder:     usedEnc,
 			WorkerID:    t.cfg.NodeID,
 			Resolutions: job.Resolutions,
@@ -646,16 +664,30 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 		})
 	}
 
-	usedEnc, bytesWritten, encSec, runErr := t.runJob(jobCtx, job, media, creds.AK, creds.SK, onProgress)
+	usedEnc, newRev, bytesWritten, encSec, runErr := t.runJob(jobCtx, job, media, creds.AK, creds.SK, onProgress)
 	cancelJob()
 	<-hbDone
 
-	// If we lost lease or job was cancelled by DELETE /api/derived, do not overwrite DB state!
+	cleanupRev := func(rev string) {
+		if rev == "" {
+			return
+		}
+		cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer ccancel()
+		if cs3, cerr := t.s3f.ForCreds(cctx, creds.AK, creds.SK); cerr == nil {
+			prefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, job.ETag, StreamSubPath(job.Mode, rev))
+			_, _ = cs3.DeletePrefix(cctx, job.Bucket, prefix)
+		}
+	}
+
+	// If we lost lease or job was cancelled by DELETE /api/derived, clean up only our unpublished rev and do not overwrite DB state!
 	if fencedOut.Load() {
+		cleanupRev(newRev)
 		return
 	}
 
 	if runErr != nil {
+		cleanupRev(newRev)
 		cleanErr := scrubPresignedURLs(runErr.Error())
 		retryable := isRetryableJobError(runErr)
 		requeued, _ := t.db.FailJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, encSec, cleanErr, retryable, 5*time.Second)
@@ -663,28 +695,36 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 			log.Printf("[gateway/wk#%d] RETRY scheduled job=%s attempt=%d/%d mode=%s: %s",
 				slot, job.ID, job.Attempt, job.MaxAttempts, job.Mode, cleanErr)
 			_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
-				Mode: job.Mode, Status: "queued", Progress: 0, Encoder: usedEnc,
+				Mode: job.Mode, Status: "queued", Progress: 0, Rev: oldRev, Encoder: usedEnc,
 				Resolutions: job.Resolutions, Renditions: job.Renditions, EncodeSec: encSec, Error: cleanErr,
 			})
 		} else {
 			log.Printf("[gateway/wk#%d] FAILED job=%s mode=%s bucket=%s key=%s: %s",
-				slot, job.ID, job.Mode, job.Bucket, job.ObjectKey, cleanErr)
+				slot, job.ID, job.Mode, sanitizeLogValue(job.Bucket), sanitizeLogValue(job.ObjectKey), cleanErr)
 			_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
-				Mode: job.Mode, Status: "failed", Encoder: usedEnc, WorkerID: t.cfg.NodeID,
+				Mode: job.Mode, Status: "failed", Rev: oldRev, Encoder: usedEnc, WorkerID: t.cfg.NodeID,
 				Resolutions: job.Resolutions, Renditions: job.Renditions, EncodeSec: encSec, Error: cleanErr,
 			})
 		}
 		return
 	}
 
-	log.Printf("[gateway/wk#%d node=%s] DONE job=%s mode=%s resolutions=%v bucket=%s key=%s encode=%.2fs bytes=%d",
-		slot, t.cfg.NodeID, job.ID, job.Mode, job.Resolutions, job.Bucket, job.ObjectKey, encSec, bytesWritten)
+	completed, compErr := t.db.CompleteJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, bytesWritten, encSec)
+	if compErr != nil || !completed {
+		log.Printf("[gateway/wk#%d node=%s] fenced at CompleteJob job=%s completed=%v err=%v; cleaning up unpublished rev=%s",
+			slot, t.cfg.NodeID, job.ID, completed, compErr, newRev)
+		cleanupRev(newRev)
+		return
+	}
 
-	_ = t.db.CompleteJob(context.Background(), job.ID, t.cfg.NodeID, usedEnc, bytesWritten, encSec)
+	log.Printf("[gateway/wk#%d node=%s] DONE job=%s mode=%s rev=%s resolutions=%v bucket=%s key=%s encode=%.2fs bytes=%d",
+		slot, t.cfg.NodeID, job.ID, job.Mode, newRev, job.Resolutions, sanitizeLogValue(job.Bucket), sanitizeLogValue(job.ObjectKey), encSec, bytesWritten)
+
 	_, _ = t.db.UpdateStreamState(job.Bucket, job.ETag, StreamState{
 		Mode:         job.Mode,
 		Status:       "ready",
 		Progress:     100,
+		Rev:          newRev,
 		Encoder:      usedEnc,
 		WorkerID:     t.cfg.NodeID,
 		Resolutions:  job.Resolutions,
@@ -692,6 +732,34 @@ func (t *Transcoder) executeClaimedJob(slot int, job *TranscodeJobRecord) {
 		DerivedBytes: bytesWritten,
 		EncodeSec:    encSec,
 	})
+
+	// Atomic blue/green GC: only delete the previous revision AFTER the new revision is live in DB.
+	if oldRev != "" && oldRev != newRev {
+		cleanupRev(oldRev)
+	} else if oldRev == "" && hadPrevReady {
+		t.cleanupLegacyRootObjects(creds.AK, creds.SK, job.Bucket, job.ETag, job.Mode)
+	}
+}
+
+func (t *Transcoder) cleanupLegacyRootObjects(ak, sk, bucket, etag, mode string) {
+	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s3c, err := t.s3f.ForCreds(cctx, ak, sk)
+	if err != nil {
+		return
+	}
+	basePrefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, etag, ModeSubDir(mode))
+	objs, err := s3c.ListObjects(cctx, bucket, basePrefix)
+	if err != nil {
+		return
+	}
+	for _, o := range objs {
+		rel := strings.TrimPrefix(o.Key, basePrefix)
+		// Only delete legacy root files (no nested rev subdir slash)
+		if rel != "" && !strings.Contains(rel, "/") {
+			_ = s3c.DeleteObject(cctx, bucket, o.Key)
+		}
+	}
 }
 
 func isRetryableJobError(err error) bool {
@@ -770,30 +838,30 @@ func (t *Transcoder) ExtractThumbnail(ctx context.Context, s3c *TenantS3, m *Med
 	return t.db.SetHasThumb(m.Bucket, m.ETag, true)
 }
 
-func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *MediaRecord, ak, sk string, onProgress func(pct int, encSec float64, usedEnc string)) (string, int64, float64, error) {
+func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *MediaRecord, ak, sk string, onProgress func(pct int, encSec float64, usedEnc string)) (string, string, int64, float64, error) {
 	isRemux := canRemuxSingleOriginal(m, job.Mode, job.Renditions)
 	usedEnc := t.encoders[job.Mode]
 	if isRemux {
 		usedEnc = "copy (remux)"
 	} else if usedEnc == "" {
-		return "", 0, 0, fmt.Errorf("encoder for %s is not available in local ffmpeg", job.Mode)
+		return "", "", 0, 0, fmt.Errorf("encoder for %s is not available in local ffmpeg", job.Mode)
 	}
 
 	onProgress(1, 0, usedEnc)
 
 	s3c, err := t.s3f.ForCreds(ctx, ak, sk)
 	if err != nil {
-		return usedEnc, 0, 0, fmt.Errorf("init tenant S3 client: %w", err)
+		return usedEnc, "", 0, 0, fmt.Errorf("init tenant S3 client: %w", err)
 	}
 
 	srcURL, err := s3c.PresignGet(ctx, m.Bucket, m.ObjectKey, 4*time.Hour, false)
 	if err != nil {
-		return usedEnc, 0, 0, fmt.Errorf("presign source: %w", err)
+		return usedEnc, "", 0, 0, fmt.Errorf("presign source: %w", err)
 	}
 
 	tmpDir, err := os.MkdirTemp(t.cfg.TranscodeTmpDir, "s3gw-cmaf-*")
 	if err != nil {
-		return usedEnc, 0, 0, err
+		return usedEnc, "", 0, 0, err
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -879,13 +947,13 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return usedEnc, 0, 0, err
+		return usedEnc, "", 0, 0, err
 	}
 	var stderrBuf strings.Builder
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		return usedEnc, 0, 0, fmt.Errorf("start ffmpeg: %w", err)
+		return usedEnc, "", 0, 0, fmt.Errorf("start ffmpeg: %w", err)
 	}
 
 	scanner := bufio.NewScanner(stdout)
@@ -907,7 +975,7 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	}
 
 	if err := cmd.Wait(); err != nil {
-		return usedEnc, 0, round2(time.Since(encodeStart).Seconds()), fmt.Errorf("ffmpeg %s failed: %v (%s)", job.Mode, err, trimTail(stderrBuf.String(), 320))
+		return usedEnc, "", 0, round2(time.Since(encodeStart).Seconds()), fmt.Errorf("ffmpeg %s failed: %v (%s)", job.Mode, err, trimTail(stderrBuf.String(), 320))
 	}
 	encodeSec := round2(time.Since(encodeStart).Seconds())
 
@@ -930,12 +998,13 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 
 	entries, err := os.ReadDir(cmafDir)
 	if err != nil || len(entries) == 0 {
-		return usedEnc, 0, encodeSec, fmt.Errorf("ffmpeg produced no CMAF outputs")
+		return usedEnc, "", 0, encodeSec, fmt.Errorf("ffmpeg produced no CMAF outputs")
 	}
 
-	subDir := ModeSubDir(job.Mode)
-	s3Prefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, m.ETag, subDir)
-	_, _ = s3c.DeletePrefix(ctx, m.Bucket, s3Prefix)
+	// Immutable versioned publishing: write to a fresh revision subdir without deleting the live revision first.
+	// This prevents partial failures from breaking live playback and avoids colliding with 1-year immutable .m4s caches.
+	newRev := NewRevID()
+	s3Prefix := fmt.Sprintf("%s/%s/%s/", t.cfg.DerivedPrefix, m.ETag, StreamSubPath(job.Mode, newRev))
 
 	var segments, manifests []os.DirEntry
 	for _, ent := range entries {
@@ -954,7 +1023,7 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	var totalBytes int64
 	for i, ent := range ordered {
 		if ctx.Err() != nil {
-			return usedEnc, totalBytes, encodeSec, ctx.Err()
+			return usedEnc, newRev, totalBytes, encodeSec, ctx.Err()
 		}
 		name := ent.Name()
 		localPath := filepath.Join(cmafDir, name)
@@ -963,7 +1032,7 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 		}
 		key := s3Prefix + name
 		if err := s3c.PutFile(ctx, m.Bucket, key, mimeForDerived(name), localPath); err != nil {
-			return usedEnc, totalBytes, encodeSec, fmt.Errorf("upload %s: %w", name, err)
+			return usedEnc, newRev, totalBytes, encodeSec, fmt.Errorf("upload %s: %w", name, err)
 		}
 		pct := 85 + int(float64(i+1)/float64(len(ordered))*14.0)
 		if pct > 99 {
@@ -978,7 +1047,7 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	if !m.HasThumb {
 		_ = t.ExtractThumbnail(ctx, s3c, m)
 	}
-	return usedEnc, totalBytes, encodeSec, nil
+	return usedEnc, newRev, totalBytes, encodeSec, nil
 }
 
 func (t *Transcoder) buildEncoderArgs(idx int, mode, encoder string, r Rendition) []string {

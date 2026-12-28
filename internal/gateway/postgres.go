@@ -238,6 +238,11 @@ func (p *PGStore) UpdateStreamState(bucket, etag string, st StreamState) (map[st
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &smap)
 	}
+	if st.Rev == "" && st.Status != "ready" {
+		if prev, ok := smap[st.Mode]; ok && prev.Rev != "" {
+			st.Rev = prev.Rev
+		}
+	}
 	smap[st.Mode] = st
 
 	agg := computeStreamAggregate(smap, st.Mode)
@@ -436,8 +441,8 @@ func (p *PGStore) HeartbeatJob(ctx context.Context, jobID, workerID string, leas
 	return n > 0, nil
 }
 
-func (p *PGStore) CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) error {
-	_, err := p.db.ExecContext(ctx, `
+func (p *PGStore) CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) (bool, error) {
+	res, err := p.db.ExecContext(ctx, `
 		UPDATE transcode_jobs
 		SET status = 'ready',
 		    progress = 100,
@@ -449,9 +454,13 @@ func (p *PGStore) CompleteJob(ctx context.Context, jobID, workerID, encoder stri
 		    cred_cipher = '',
 		    lease_until = NULL,
 		    updated_at = NOW()
-		WHERE id = $1 AND worker_id = $2
+		WHERE id = $1 AND worker_id = $2 AND status = 'running'
 	`, jobID, workerID, encoder, derivedBytes, encodeSec)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (p *PGStore) FailJob(ctx context.Context, jobID, workerID, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (bool, error) {
@@ -520,7 +529,7 @@ func (p *PGStore) ReclaimExpiredJobs(ctx context.Context) (int, int, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, bucket, etag, mode, resolutions_json, renditions_json, encoder, attempt, max_attempts
 		FROM transcode_jobs
-		WHERE status = 'running' AND lease_until < NOW()
+		WHERE status = 'running' AND (lease_until IS NULL OR lease_until < NOW())
 		FOR UPDATE SKIP LOCKED
 	`)
 	if err != nil {

@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+bin/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+docs/
+scripts/
+.DS_Store

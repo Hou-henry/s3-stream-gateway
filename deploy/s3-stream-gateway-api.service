@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=dapp
+Group=dapp
+NoNewPrivileges=true
 WorkingDirectory=/opt/s3-stream-gateway
 EnvironmentFile=/opt/s3-stream-gateway/.env
 Environment=PATH=/opt/s3-stream-gateway/bin:/opt/s3-stream-media/bin:/usr/local/bin:/usr/bin:/bin

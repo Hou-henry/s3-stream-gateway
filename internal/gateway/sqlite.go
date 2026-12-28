@@ -111,10 +111,10 @@ func OpenDB(dbPath string) (*DB, error) {
 
 	_, _ = db.Exec(`ALTER TABLE media_items ADD COLUMN streams_json TEXT NOT NULL DEFAULT '{}'`)
 
-	// In single-node SQLite mode, reset any in-progress jobs interrupted by process restart
+	// In single-node SQLite mode, requeue interrupted running jobs instead of losing pending work
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = db.Exec(`UPDATE transcode_jobs SET status = 'failed', active_key = NULL, cred_cipher = '', lease_until = NULL, error = 'interrupted by single-node restart', updated_at = ? WHERE status IN ('queued', 'running')`, now)
-	_, _ = db.Exec(`UPDATE media_items SET cmaf_status = 'none', cmaf_progress = 0 WHERE cmaf_status IN ('queued', 'running')`)
+	_, _ = db.Exec(`UPDATE transcode_jobs SET status = 'queued', worker_id = '', lease_until = NULL, progress = 0, error = 'requeued after single-node restart', next_run_at = ?, updated_at = ? WHERE status = 'running'`, now, now)
+	_, _ = db.Exec(`UPDATE media_items SET cmaf_status = 'queued', cmaf_progress = 0 WHERE cmaf_status = 'running'`)
 	d := &DB{db: db}
 	d.resetStaleStreams()
 	return d, nil
@@ -147,8 +147,8 @@ func (d *DB) resetStaleStreams() {
 		}
 		changed := false
 		for k, st := range m {
-			if st.Status == "queued" || st.Status == "running" {
-				st.Status = "none"
+			if st.Status == "running" {
+				st.Status = "queued"
 				st.Progress = 0
 				m[k] = st
 				changed = true
@@ -291,6 +291,11 @@ func (d *DB) UpdateStreamState(bucket, etag string, st StreamState) (map[string]
 	smap := map[string]StreamState{}
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &smap)
+	}
+	if st.Rev == "" && st.Status != "ready" {
+		if prev, ok := smap[st.Mode]; ok && prev.Rev != "" {
+			st.Rev = prev.Rev
+		}
 	}
 	smap[st.Mode] = st
 	return smap, d.writeStreamsAggregate(bucket, etag, smap, st.Mode)
@@ -473,23 +478,33 @@ func (d *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, lease tim
 	return n > 0, nil
 }
 
-func (d *DB) CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) error {
+func (d *DB) CompleteJob(ctx context.Context, jobID, workerID, encoder string, derivedBytes int64, encodeSec float64) (bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := d.db.ExecContext(ctx, `
+	res, err := d.db.ExecContext(ctx, `
 		UPDATE transcode_jobs
 		SET status = 'ready', progress = 100,
 		    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 		    derived_bytes = ?, encode_sec = ?, error = '',
 		    active_key = NULL, cred_cipher = '', lease_until = NULL, updated_at = ?
-		WHERE id = ? AND worker_id = ?
+		WHERE id = ? AND worker_id = ? AND status = 'running'
 	`, encoder, encoder, derivedBytes, encodeSec, now, jobID, workerID)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (d *DB) FailJob(ctx context.Context, jobID, workerID, encoder string, encodeSec float64, errMsg string, retryable bool, retryDelay time.Duration) (bool, error) {
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	now := time.Now().UTC()
 	var attempt, maxAttempts int
-	err := d.db.QueryRowContext(ctx, `SELECT attempt, max_attempts FROM transcode_jobs WHERE id = ? AND worker_id = ?`, jobID, workerID).Scan(&attempt, &maxAttempts)
+	err = tx.QueryRowContext(ctx, `SELECT attempt, max_attempts FROM transcode_jobs WHERE id = ? AND worker_id = ? AND status = 'running'`, jobID, workerID).Scan(&attempt, &maxAttempts)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -498,24 +513,33 @@ func (d *DB) FailJob(ctx context.Context, jobID, workerID, encoder string, encod
 	}
 
 	if retryable && attempt < maxAttempts {
-		_, err := d.db.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE transcode_jobs
 			SET status = 'queued', worker_id = '', lease_until = NULL, progress = 0,
 			    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 			    encode_sec = ?, error = ?, next_run_at = ?, updated_at = ?
-			WHERE id = ?
-		`, encoder, encoder, encodeSec, errMsg, now.Add(retryDelay).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), jobID)
-		return err == nil, err
+			WHERE id = ? AND worker_id = ? AND status = 'running'
+		`, encoder, encoder, encodeSec, errMsg, now.Add(retryDelay).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), jobID, workerID)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return false, nil
+		}
+		return true, tx.Commit()
 	}
 
-	_, err = d.db.ExecContext(ctx, `
+	if _, err = tx.ExecContext(ctx, `
 		UPDATE transcode_jobs
 		SET status = 'failed',
 		    encoder = CASE WHEN ? != '' THEN ? ELSE encoder END,
 		    encode_sec = ?, error = ?, active_key = NULL, cred_cipher = '', lease_until = NULL, updated_at = ?
-		WHERE id = ?
-	`, encoder, encoder, encodeSec, errMsg, now.Format(time.RFC3339Nano), jobID)
-	return false, err
+		WHERE id = ? AND worker_id = ? AND status = 'running'
+	`, encoder, encoder, encodeSec, errMsg, now.Format(time.RFC3339Nano), jobID, workerID); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
 }
 
 func (d *DB) ReclaimExpiredJobs(ctx context.Context) (int, int, error) {
@@ -524,7 +548,7 @@ func (d *DB) ReclaimExpiredJobs(ctx context.Context) (int, int, error) {
 	rows, err := d.db.QueryContext(ctx, `
 		SELECT id, bucket, etag, mode, resolutions_json, renditions_json, encoder, attempt, max_attempts
 		FROM transcode_jobs
-		WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?
+		WHERE status = 'running' AND (lease_until IS NULL OR lease_until < ?)
 	`, nowStr)
 	if err != nil {
 		return 0, 0, err
@@ -549,25 +573,37 @@ func (d *DB) ReclaimExpiredJobs(ctx context.Context) (int, int, error) {
 		_ = json.Unmarshal([]byte(s.resJSON), &res)
 		_ = json.Unmarshal([]byte(s.rendJSON), &rends)
 		if s.attempt < s.maxAttempts {
-			_, _ = d.db.ExecContext(ctx, `
+			resExec, err := d.db.ExecContext(ctx, `
 				UPDATE transcode_jobs
 				SET status = 'queued', worker_id = '', lease_until = NULL, progress = 0,
 				    error = 'worker lease expired; requeued for failover',
 				    next_run_at = ?, updated_at = ?
-				WHERE id = ?
+				WHERE id = ? AND status = 'running'
 			`, now.Add(3*time.Second).Format(time.RFC3339Nano), nowStr, s.id)
+			if err != nil {
+				continue
+			}
+			if n, _ := resExec.RowsAffected(); n == 0 {
+				continue
+			}
 			_, _ = d.UpdateStreamState(s.bucket, s.etag, StreamState{
 				Mode: s.mode, Status: "queued", Progress: 0, Encoder: s.encoder, Resolutions: res, Renditions: rends,
 				Error: "worker lease expired; requeued for failover",
 			})
 			requeued++
 		} else {
-			_, _ = d.db.ExecContext(ctx, `
+			resExec, err := d.db.ExecContext(ctx, `
 				UPDATE transcode_jobs
 				SET status = 'failed', active_key = NULL, cred_cipher = '', lease_until = NULL,
 				    error = 'worker lease expired after max attempts', updated_at = ?
-				WHERE id = ?
+				WHERE id = ? AND status = 'running'
 			`, nowStr, s.id)
+			if err != nil {
+				continue
+			}
+			if n, _ := resExec.RowsAffected(); n == 0 {
+				continue
+			}
 			_, _ = d.UpdateStreamState(s.bucket, s.etag, StreamState{
 				Mode: s.mode, Status: "failed", Encoder: s.encoder, Resolutions: res, Renditions: rends,
 				Error: "worker lease expired after max attempts",

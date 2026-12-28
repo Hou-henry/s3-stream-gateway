@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -428,8 +431,14 @@ func runStoreQueueContract(t *testing.T, st Store, bucket string) {
 	if err != nil || claimed2 == nil || claimed2.ID != j1.ID || claimed2.Attempt != 2 || claimed2.CredCipher != "cipher-secret-1" {
 		t.Fatalf("second ClaimNextJob mismatch: got=%+v err=%v", claimed2, err)
 	}
-	if err := st.CompleteJob(ctx, j1.ID, "worker-B", "libx265", 99999, 22.4); err != nil {
-		t.Fatalf("CompleteJob: %v", err)
+	completed, err := st.CompleteJob(ctx, j1.ID, "worker-B", "libx265", 99999, 22.4)
+	if err != nil || !completed {
+		t.Fatalf("CompleteJob by owner failed: completed=%v err=%v", completed, err)
+	}
+	// M7 guard: duplicate or non-owner CompleteJob must report completed=false
+	completedAgain, err := st.CompleteJob(ctx, j1.ID, "worker-A", "libx265", 99999, 22.4)
+	if err != nil || completedAgain {
+		t.Fatalf("CompleteJob by non-owner / already-finished must return false: completed=%v err=%v", completedAgain, err)
 	}
 
 	// 4. After completion, active_key is released -> re-enqueueing same (bucket,etag,mode) succeeds cleanly
@@ -447,5 +456,413 @@ func runStoreQueueContract(t *testing.T, st Store, bucket string) {
 	}
 	if none, err := st.ClaimNextJob(ctx, "worker-C", 10*time.Second); err != nil || (none != nil && none.Bucket == bucket) {
 		t.Fatalf("expected no active job after cancel, got %+v err=%v", none, err)
+	}
+}
+
+func TestConfigSecretStrengthAndDecoupledTimeouts(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://u:p@127.0.0.1:5432/db")
+	t.Setenv("PLAY_TOKEN_SECRET", "too-short-secret")
+	if _, err := LoadConfig("api"); err == nil {
+		t.Fatalf("expected error for short PLAY_TOKEN_SECRET (<32 chars)")
+	}
+	if _, err := LoadConfig("all"); err == nil {
+		t.Fatalf("expected error for short explicit PLAY_TOKEN_SECRET in role=all")
+	}
+
+	strong := strings.Repeat("a", 64)
+	t.Setenv("PLAY_TOKEN_SECRET", strong)
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	cfg, err := LoadConfig("all")
+	if err != nil {
+		t.Fatalf("LoadConfig with strong secret: %v", err)
+	}
+	if cfg.JobExecTimeout != 4*time.Hour || cfg.DrainTimeout != 30*time.Minute {
+		t.Fatalf("expected decoupled timeouts exec=4h drain=30m, got exec=%s drain=%s", cfg.JobExecTimeout, cfg.DrainTimeout)
+	}
+}
+
+func TestTokenLengthLimitAndVersionPrefix(t *testing.T) {
+	key := deriveMasterKey(strings.Repeat("k", 48))
+	codec, err := NewTokenCodec(key)
+	if err != nil {
+		t.Fatalf("NewTokenCodec: %v", err)
+	}
+	tok, err := codec.Seal(PlayTokenPayload{
+		AK: "AK1", SK: "SK1", Bucket: "b1", ETag: "e1", Exp: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if !strings.HasPrefix(tok, "v2.") {
+		t.Fatalf("expected v2. prefix on token, got %q", tok)
+	}
+	oversized := "v2." + strings.Repeat("A", maxTokenEncodedLen+100)
+	if _, err := codec.Open(oversized); err != ErrInvalidToken {
+		t.Fatalf("expected ErrInvalidToken for oversized token, got %v", err)
+	}
+}
+
+func TestHTTPDataPlaneSecurityHeadersHEADAndRange(t *testing.T) {
+	var headCalls, getCalls atomic.Int32
+	stubS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			headCalls.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8") // malicious S3 metadata!
+			w.Header().Set("Content-Length", "16")
+			w.Header().Set("ETag", `"seg-etag-1"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			getCalls.Add(1)
+			if r.Header.Get("Range") == "bytes=999999-" {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8") // malicious S3 metadata!
+			w.Header().Set("ETag", `"seg-etag-1"`)
+			if r.Header.Get("Range") == "bytes=0-3" {
+				w.Header().Set("Content-Range", "bytes 0-3/16")
+				w.Header().Set("Content-Length", "4")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("0123"))
+				return
+			}
+			w.Header().Set("Content-Length", "16")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("0123456789abcdef"))
+		}
+	}))
+	defer stubS3.Close()
+
+	cfg := &Config{
+		Role:               "all",
+		S3Endpoints:        []string{stubS3.URL},
+		S3PublicEndpoint:   stubS3.URL,
+		S3Region:           "us-east-1",
+		S3UsePathStyle:     true,
+		DerivedPrefix:      ".stream-media",
+		CORSAllowedOrigins: []string{"*"},
+	}
+	codec, err := NewTokenCodec(deriveMasterKey(strings.Repeat("x", 48)))
+	if err != nil {
+		t.Fatalf("NewTokenCodec: %v", err)
+	}
+	tok, err := codec.Seal(PlayTokenPayload{
+		AK: "AK", SK: "SK", Bucket: "b1", ETag: "etag1", Exp: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	srv := NewServer(cfg, NewS3Factory(cfg), nil, nil, codec)
+	h := srv.Handler()
+
+	// 1. Stored-XSS block: .html under derived prefix MUST return 404 without even calling S3
+	recXSS := httptest.NewRecorder()
+	h.ServeHTTP(recXSS, httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/evil.html", nil))
+	if recXSS.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for .html on data plane, got %d body=%s", recXSS.Code, recXSS.Body.String())
+	}
+	if getCalls.Load() != 0 || headCalls.Load() != 0 {
+		t.Fatalf("expected 0 S3 calls for blocked .html extension, got get=%d head=%d", getCalls.Load(), headCalls.Load())
+	}
+
+	// 2. .m4s segment must ignore malicious S3 text/html Content-Type and force video/iso.segment + nosniff + sandbox + 1y immutable
+	recSeg := httptest.NewRecorder()
+	h.ServeHTTP(recSeg, httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/r_abc123/seg-1.m4s", nil))
+	if recSeg.Code != http.StatusOK {
+		t.Fatalf("GET .m4s status=%d", recSeg.Code)
+	}
+	if ct := recSeg.Header().Get("Content-Type"); ct != "video/iso.segment" {
+		t.Fatalf("expected forced video/iso.segment, got %q", ct)
+	}
+	if recSeg.Header().Get("X-Content-Type-Options") != "nosniff" || recSeg.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("missing security headers: nosniff=%q csp=%q", recSeg.Header().Get("X-Content-Type-Options"), recSeg.Header().Get("Content-Security-Policy"))
+	}
+	if cc := recSeg.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("unexpected .m4s Cache-Control: %q", cc)
+	}
+
+	// 3. Manifest .mpd gets max-age=300 and forced application/dash+xml
+	recMPD := httptest.NewRecorder()
+	h.ServeHTTP(recMPD, httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/r_abc123/manifest.mpd", nil))
+	if recMPD.Code != http.StatusOK || recMPD.Header().Get("Content-Type") != "application/dash+xml" || recMPD.Header().Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("unexpected .mpd response: code=%d ct=%q cc=%q", recMPD.Code, recMPD.Header().Get("Content-Type"), recMPD.Header().Get("Cache-Control"))
+	}
+
+	// 4. HEAD uses S3 HeadObject (not GetObject)
+	beforeGet := getCalls.Load()
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "/api/p/"+tok+"/cmaf/r_abc123/seg-1.m4s", nil))
+	if recHead.Code != http.StatusOK || headCalls.Load() != 1 || getCalls.Load() != beforeGet {
+		t.Fatalf("HEAD should call HeadObject only: code=%d headCalls=%d getDelta=%d", recHead.Code, headCalls.Load(), getCalls.Load()-beforeGet)
+	}
+
+	// 5. Range 206 and unsatisfiable Range 416
+	req206 := httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/r_abc123/seg-1.m4s", nil)
+	req206.Header.Set("Range", "bytes=0-3")
+	rec206 := httptest.NewRecorder()
+	h.ServeHTTP(rec206, req206)
+	if rec206.Code != http.StatusPartialContent || rec206.Body.String() != "0123" {
+		t.Fatalf("Range 206 failed: code=%d body=%q", rec206.Code, rec206.Body.String())
+	}
+
+	req416 := httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/r_abc123/seg-1.m4s", nil)
+	req416.Header.Set("Range", "bytes=999999-")
+	rec416 := httptest.NewRecorder()
+	h.ServeHTTP(rec416, req416)
+	if rec416.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("expected 416 for unsatisfiable range, got %d", rec416.Code)
+	}
+}
+
+func TestHTTPBoundariesHealthBodyLimitCORSAndRecovery(t *testing.T) {
+	cfg := &Config{
+		Role:                "api",
+		NodeID:              "api-test",
+		S3Endpoints:         []string{"http://10.19.1.93:8333"},
+		S3PublicEndpoint:    "http://10.19.1.93:8333",
+		DerivedPrefix:       ".stream-media",
+		DocsDisabled:        true,
+		HealthExposeDetails: false,
+		CORSAllowedOrigins:  []string{"https://trusted.example.com"},
+	}
+	srv := NewServer(cfg, NewS3Factory(cfg), nil, nil, nil)
+	h := srv.Handler()
+
+	// 1. /api/health omits internal s3_endpoint by default
+	recH := httptest.NewRecorder()
+	h.ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if recH.Code != http.StatusOK || strings.Contains(recH.Body.String(), "10.19.1.93") {
+		t.Fatalf("health leaked internal S3 endpoint or bad status: code=%d body=%s", recH.Code, recH.Body.String())
+	}
+
+	// 2. DOCS_ENABLED=false disables /docs
+	recD := httptest.NewRecorder()
+	h.ServeHTTP(recD, httptest.NewRequest(http.MethodGet, "/docs", nil))
+	if recD.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when DocsDisabled=true, got %d", recD.Code)
+	}
+
+	// 3. CORS allowlist honors trusted origin and rejects untrusted origin
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	reqOK.Header.Set("Origin", "https://trusted.example.com")
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if got := recOK.Header().Get("Access-Control-Allow-Origin"); got != "https://trusted.example.com" {
+		t.Fatalf("expected trusted CORS origin echoed, got %q", got)
+	}
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	reqBad.Header.Set("Origin", "https://evil.example.com")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if got := recBad.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty CORS header for untrusted origin, got %q", got)
+	}
+
+	// 4. Oversized JSON body (>64KB) rejected with 413
+	bigBody := `{"bucket":"b1","object_key":"` + strings.Repeat("a", maxJSONBodyBytes+1024) + `"}`
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/play", strings.NewReader(bigBody))
+	reqBig.Header.Set("X-S3-Access-Key", "AK")
+	reqBig.Header.Set("X-S3-Secret-Key", "SK")
+	recBig := httptest.NewRecorder()
+	h.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >64KB JSON body, got %d body=%s", recBig.Code, recBig.Body.String())
+	}
+
+	// 5. Panic recovery middleware catches panics cleanly
+	panicHandler := withRecovery(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic("boom")
+	}))
+	recP := httptest.NewRecorder()
+	panicHandler.ServeHTTP(recP, httptest.NewRequest(http.MethodGet, "/boom", nil))
+	if recP.Code != http.StatusInternalServerError || !strings.Contains(recP.Body.String(), "internal server error") {
+		t.Fatalf("expected 500 JSON from recovery middleware, got code=%d body=%s", recP.Code, recP.Body.String())
+	}
+}
+
+func TestPlayVersionedRevURLsProbeNotCachedAndDeleteETagGuard(t *testing.T) {
+	var listCalls atomic.Int32
+	stubS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") == "2" {
+			listCalls.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b1</Name><IsTruncated>false</IsTruncated></ListBucketResult>`))
+			return
+		}
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("ETag", `"etag-probe-test"`)
+			w.Header().Set("Content-Length", "12")
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Deliberately invalid MP4 bytes so ffprobe fails
+			w.Header().Set("Content-Length", "12")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("not-an-mp4!!"))
+		}
+	}))
+	defer stubS3.Close()
+
+	db, err := OpenDB(filepath.Join(t.TempDir(), "http.db"))
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer db.Close()
+
+	cfg := &Config{
+		Role:             "all",
+		S3Endpoints:      []string{stubS3.URL},
+		S3PublicEndpoint: stubS3.URL,
+		S3Region:         "us-east-1",
+		S3UsePathStyle:   true,
+		S3PresignTTL:     time.Hour,
+		DerivedPrefix:    ".stream-media",
+	}
+	codec, _ := NewTokenCodec(deriveMasterKey(strings.Repeat("z", 48)))
+	srv := NewServer(cfg, NewS3Factory(cfg), db, nil, codec)
+	h := srv.Handler()
+
+	// 1. M8: When ffprobe fails, POST /api/play must NOT permanently cache empty 0x0 metadata in DB
+	playReq := httptest.NewRequest(http.MethodPost, "/api/play", bytes.NewBufferString(`{"bucket":"b1","object_key":"broken.mp4"}`))
+	playReq.Header.Set("X-S3-Access-Key", "AK")
+	playReq.Header.Set("X-S3-Secret-Key", "SK")
+	playRec := httptest.NewRecorder()
+	h.ServeHTTP(playRec, playReq)
+	if playRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/play status=%d body=%s", playRec.Code, playRec.Body.String())
+	}
+	if _, err := db.Get("b1", "broken.mp4"); err == nil {
+		t.Fatalf("failed ffprobe must NOT be persisted into media_items cache")
+	}
+
+	// 2. H3: Pre-indexed record with versioned Rev produces /cmaf/<rev>/manifest.mpd URLs
+	if err := db.Upsert(&MediaRecord{
+		ID: MakeMediaID("b1", "ready.mp4"), Bucket: "b1", ObjectKey: "ready.mp4",
+		ETag: "etag-probe-test", SizeBytes: 12, LastModified: time.Now().UTC(),
+		Width: 1280, Height: 720, VideoCodec: "h264", CanDirectPlay: true,
+		CMAFStatus: "ready", CMAFMode: "h264", CMAFProgress: 100,
+		Streams: map[string]StreamState{
+			"h264": {Mode: "h264", Status: "ready", Progress: 100, Rev: "r_deadbeef1234"},
+			"h265": {Mode: "h265", Status: "ready", Progress: 100, Rev: ""}, // legacy unversioned
+		},
+	}); err != nil {
+		t.Fatalf("Upsert ready.mp4: %v", err)
+	}
+	playReady := httptest.NewRequest(http.MethodPost, "/api/play", bytes.NewBufferString(`{"bucket":"b1","object_key":"ready.mp4","codec":"h264"}`))
+	playReady.Header.Set("X-S3-Access-Key", "AK")
+	playReady.Header.Set("X-S3-Secret-Key", "SK")
+	recReady := httptest.NewRecorder()
+	h.ServeHTTP(recReady, playReady)
+	var playJSON map[string]any
+	if err := json.Unmarshal(recReady.Body.Bytes(), &playJSON); err != nil {
+		t.Fatalf("decode play resp: %v", err)
+	}
+	dashURL, _ := playJSON["dash_url"].(string)
+	if !strings.HasSuffix(dashURL, "/cmaf/r_deadbeef1234/manifest.mpd") {
+		t.Fatalf("expected versioned dash_url ending with /cmaf/r_deadbeef1234/manifest.mpd, got %q", dashURL)
+	}
+	streamsMap, _ := playJSON["streams"].(map[string]any)
+	h265Map, _ := streamsMap["h265"].(map[string]any)
+	if legacyURL, _ := h265Map["dash_url"].(string); !strings.HasSuffix(legacyURL, "/cmaf_h265/manifest.mpd") {
+		t.Fatalf("expected legacy unversioned dash_url for empty rev, got %q", legacyURL)
+	}
+
+	// 3. M12: DELETE /api/derived with arbitrary unindexed etag must NOT issue S3 ListObjects/Delete
+	beforeList := listCalls.Load()
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/derived", bytes.NewBufferString(`{"bucket":"b1","etag":"UNINDEXED-ARBITRARY-ETAG"}`))
+	delReq.Header.Set("X-S3-Access-Key", "AK")
+	delReq.Header.Set("X-S3-Secret-Key", "SK")
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK || listCalls.Load() != beforeList {
+		t.Fatalf("unindexed etag delete should skip S3 listing: code=%d listDelta=%d body=%s", delRec.Code, listCalls.Load()-beforeList, delRec.Body.String())
+	}
+}
+
+func TestSQLiteRestartRequeuesInsteadOfDroppingQueue(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "restart.db")
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB 1: %v", err)
+	}
+	ctx := context.Background()
+	_, j1, err := db.EnqueueJob(ctx, &TranscodeJobRecord{
+		Bucket: "b1", ObjectKey: "a.mp4", ETag: "e1", Mode: "h264", MaxAttempts: 3, CredCipher: "c1",
+	})
+	if err != nil {
+		t.Fatalf("enqueue j1: %v", err)
+	}
+	_, j2, err := db.EnqueueJob(ctx, &TranscodeJobRecord{
+		Bucket: "b1", ObjectKey: "b.mp4", ETag: "e2", Mode: "h264", MaxAttempts: 3, CredCipher: "c2",
+	})
+	if err != nil {
+		t.Fatalf("enqueue j2: %v", err)
+	}
+	// Claim j1 -> running; leave j2 -> queued
+	if _, err := db.ClaimNextJob(ctx, "wk-before", 30*time.Second); err != nil {
+		t.Fatalf("claim j1: %v", err)
+	}
+	_ = db.Close()
+
+	// Reopen DB (simulating single-node restart): BOTH j1 and j2 must be claimable!
+	db2, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB 2: %v", err)
+	}
+	defer db2.Close()
+
+	c1, err := db2.ClaimNextJob(ctx, "wk-after", 30*time.Second)
+	c2, err2 := db2.ClaimNextJob(ctx, "wk-after", 30*time.Second)
+	if c1 == nil || c2 == nil {
+		t.Fatalf("expected both jobs recoverable after restart: c1=%+v (%v) c2=%+v (%v)", c1, err, c2, err2)
+	}
+	gotIDs := []string{c1.ID, c2.ID}
+	if !slices.Contains(gotIDs, j1.ID) || !slices.Contains(gotIDs, j2.ID) {
+		t.Fatalf("unexpected reclaimed job IDs: got %v want {%s, %s}", gotIDs, j1.ID, j2.ID)
+	}
+
+	// M6: running row with lease_until IS NULL must also be reclaimed
+	if _, err := db2.db.Exec(`UPDATE transcode_jobs SET lease_until = NULL WHERE id = ?`, c1.ID); err != nil {
+		t.Fatalf("nullify lease_until: %v", err)
+	}
+	reqN, failN, err := db2.ReclaimExpiredJobs(ctx)
+	if err != nil || reqN != 1 || failN != 0 {
+		t.Fatalf("expected 1 reclaimed NULL-lease job, got req=%d fail=%d err=%v", reqN, failN, err)
+	}
+}
+
+func TestS3FactoryRuntimeFailoverAndCache(t *testing.T) {
+	s1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	s2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s2.Close()
+
+	cfg := &Config{
+		S3Endpoints:    []string{s1.URL, s2.URL},
+		S3Region:       "us-east-1",
+		S3UsePathStyle: true,
+	}
+	f := NewS3Factory(cfg)
+	if f.ActiveEndpoint() != s1.URL {
+		t.Fatalf("expected initial active=%s got=%s", s1.URL, f.ActiveEndpoint())
+	}
+
+	c1, err := f.ForCreds(context.Background(), "AK", "SK")
+	c2, err2 := f.ForCreds(context.Background(), "AK", "SK")
+	if err != nil || err2 != nil || c1 != c2 {
+		t.Fatalf("expected cached TenantS3 client pointer reuse")
+	}
+
+	// Shut down s1 -> next S3 transport failure must automatically fail over to s2
+	s1.Close()
+	_ = c1.HeadBucket(context.Background(), "b1")
+	if f.ActiveEndpoint() != s2.URL {
+		t.Fatalf("expected runtime failover to %s, still on %s", s2.URL, f.ActiveEndpoint())
 	}
 }

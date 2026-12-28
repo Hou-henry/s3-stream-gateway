@@ -780,9 +780,10 @@
         const encs = data.encoders ? Object.entries(data.encoders).filter(([,v]) => v).map(([k,v]) => k + ":" + v).join("/") : "";
         const encPart = encs ? " · " + encs : "";
         const dotColor = data.db_ok === false ? "var(--red)" : "var(--green)";
+        const epPart = data.s3_endpoint ? (" · " + data.s3_endpoint) : "";
         document.getElementById("health-pill").innerHTML =
           '<span class="dot" style="background:' + dotColor + '"></span> ' +
-          escHtml(roleTag + "/" + dbTag) + ' · ' + escHtml(data.s3_endpoint || "") + escHtml(encPart + qPart);
+          escHtml(roleTag + "/" + dbTag + epPart + encPart + qPart);
       } catch {
         document.getElementById("health-pill").textContent = "健康检查失败";
       }

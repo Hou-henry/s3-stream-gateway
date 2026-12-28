@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -21,38 +23,52 @@ import (
 	"s3-stream-gateway/internal/probe"
 )
 
+const maxJSONBodyBytes = 64 << 10 // 64 KiB
+
 type Server struct {
 	cfg    *Config
 	s3f    *S3Factory
 	db     Store
 	tc     *Transcoder
 	tokens *TokenCodec
+
+	thumbSem      chan struct{}
+	thumbMu       sync.Mutex
+	thumbInFlight map[string]bool
 }
 
 func NewServer(cfg *Config, s3f *S3Factory, db Store, tc *Transcoder, tokens *TokenCodec) *Server {
+	tcConc := 2
+	if cfg != nil && cfg.ThumbConcurrency > 0 {
+		tcConc = cfg.ThumbConcurrency
+	}
 	return &Server{
-		cfg:    cfg,
-		s3f:    s3f,
-		db:     db,
-		tc:     tc,
-		tokens: tokens,
+		cfg:           cfg,
+		s3f:           s3f,
+		db:            db,
+		tc:            tc,
+		tokens:        tokens,
+		thumbSem:      make(chan struct{}, tcConc),
+		thumbInFlight: make(map[string]bool),
 	}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Online interactive API documentation & OpenAPI 3.0.3 spec
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			writeErr(w, http.StatusNotFound, "route not found; see GET /docs")
-			return
-		}
-		http.Redirect(w, r, "/docs", http.StatusFound)
-	})
-	mux.HandleFunc("GET /docs", s.handleDocsHTML)
-	mux.HandleFunc("GET /docs/shaka-player.compiled.js", s.handleShakaJS)
-	mux.HandleFunc("GET /openapi.json", s.handleOpenAPIJSON)
+	// Online interactive API documentation & OpenAPI 3.0.3 spec (toggleable via DOCS_ENABLED)
+	if s.cfg == nil || !s.cfg.DocsDisabled {
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				writeErr(w, http.StatusNotFound, "route not found; see GET /docs")
+				return
+			}
+			http.Redirect(w, r, "/docs", http.StatusFound)
+		})
+		mux.HandleFunc("GET /docs", s.handleDocsHTML)
+		mux.HandleFunc("GET /docs/shaka-player.compiled.js", s.handleShakaJS)
+		mux.HandleFunc("GET /openapi.json", s.handleOpenAPIJSON)
+	}
 
 	// Public health endpoint
 	mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -68,7 +84,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/p/{token}/{path...}", s.handlePlayProxy)
 	mux.HandleFunc("HEAD /api/p/{token}/{path...}", s.handlePlayProxy)
 
-	return withCORS(mux)
+	var origins []string
+	if s.cfg != nil {
+		origins = s.cfg.CORSAllowedOrigins
+	}
+	return withRecovery(withCORS(origins, mux))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -89,27 +109,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusServiceUnavailable
 		status = "db_unavailable"
 	}
-	var activeS3 string
-	if s.s3f != nil {
-		activeS3 = s.s3f.ActiveEndpoint()
-	}
 	var encName string
 	var encs map[string]string
 	if s.tc != nil {
 		encName = s.tc.EncoderName()
 		encs = s.tc.Encoders()
 	}
-	writeJSON(w, code, map[string]any{
+	payload := map[string]any{
 		"status":                status,
 		"service":               "s3-stream-gateway",
-		"version":               "3.0",
+		"version":               "3.1",
 		"role":                  s.cfg.Role,
 		"node_id":               s.cfg.NodeID,
 		"db_backend":            backend,
 		"db_ok":                 dbOK,
 		"queue":                 qStats,
-		"s3_endpoint":           activeS3,
-		"s3_public_endpoint":    s.cfg.S3PublicEndpoint,
 		"derived_prefix":        s.cfg.DerivedPrefix,
 		"encoder":               encName,
 		"encoders":              encs,
@@ -117,9 +131,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"supported_resolutions": []string{"original", "1080p", "720p", "360p"},
 		"transcode_concurrency": s.cfg.TranscodeConcurrency,
 		"ffmpeg_threads":        s.cfg.FFmpegThreads,
-		"docs_url":              s.baseURL(r) + "/docs",
-		"openapi_url":           s.baseURL(r) + "/openapi.json",
-	})
+	}
+	if !s.cfg.DocsDisabled {
+		payload["docs_url"] = s.baseURL(r) + "/docs"
+		payload["openapi_url"] = s.baseURL(r) + "/openapi.json"
+	}
+	if s.cfg.HealthExposeDetails {
+		if s.s3f != nil {
+			payload["s3_endpoint"] = s.s3f.ActiveEndpoint()
+		}
+		payload["s3_public_endpoint"] = s.cfg.S3PublicEndpoint
+	}
+	writeJSON(w, code, payload)
 }
 
 func (s *Server) extractTenant(r *http.Request) (ak, sk string, cli *TenantS3, ok bool, status int, msg string) {
@@ -168,11 +191,12 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key, 
 			if st, ok := existing.Streams[mode]; ok && st.Status == "ready" {
 				continue
 			}
-			if s.hasReadyManifest(ctx, s3c, bucket, info.ETag, mode) {
+			if rev, ok := s.findReadyRev(ctx, s3c, bucket, info.ETag, mode); ok {
 				st := existing.Streams[mode]
 				st.Mode = mode
 				st.Status = "ready"
 				st.Progress = 100
+				st.Rev = rev
 				if smap, uerr := s.db.UpdateStreamState(bucket, info.ETag, st); uerr == nil {
 					existing.Streams = smap
 					existing.CMAFStatus = "ready"
@@ -197,9 +221,9 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key, 
 	if err != nil {
 		return nil, http.StatusBadGateway, "failed to presign object for probe"
 	}
-	pr, err := probe.ProbeURL(ctx, probeURL, key)
-	if err != nil {
-		log.Printf("[gateway/probe] warning bucket=%s key=%s: %s", bucket, key, scrubPresignedURLs(err.Error()))
+	pr, probeErr := probe.ProbeURL(ctx, probeURL, key)
+	if probeErr != nil {
+		log.Printf("[gateway/probe] warning bucket=%s key=%s: %s", sanitizeLogValue(bucket), sanitizeLogValue(key), scrubPresignedURLs(probeErr.Error()))
 		pr = &probe.Result{Subtitles: []probe.SubtitleTrack{}}
 	}
 
@@ -208,11 +232,12 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key, 
 	cmafMode := ""
 	cmafProgress := 0
 	for _, mode := range []string{"h264", "h265", "remux"} {
-		if s.hasReadyManifest(ctx, s3c, bucket, info.ETag, mode) {
+		if rev, ok := s.findReadyRev(ctx, s3c, bucket, info.ETag, mode); ok {
 			streams[mode] = StreamState{
 				Mode:     mode,
 				Status:   "ready",
 				Progress: 100,
+				Rev:      rev,
 			}
 			cmafStatus = "ready"
 			cmafProgress = 100
@@ -246,28 +271,97 @@ func (s *Server) ensureIndexed(ctx context.Context, s3c *TenantS3, bucket, key, 
 		CMAFProgress:  cmafProgress,
 		Streams:       streams,
 	}
-	if err := s.db.Upsert(rec); err != nil {
-		return nil, http.StatusInternalServerError, "failed to save media metadata"
+
+	// Do NOT permanently cache empty/failed probe metadata; only persist when ffprobe succeeded.
+	if probeErr == nil {
+		if err := s.db.Upsert(rec); err != nil {
+			return nil, http.StatusInternalServerError, "failed to save media metadata"
+		}
 	}
 
-	if !hasThumb && rec.VideoCodec != "" {
-		cp := *rec
-		go func(mediaCopy MediaRecord, keyA, keyS string) {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-			defer cancel()
-			bgS3, err := s.s3f.ForCreds(bgCtx, keyA, keyS)
-			if err != nil {
-				return
-			}
-			_ = s.tc.ExtractThumbnail(bgCtx, bgS3, &mediaCopy)
-		}(cp, ak, sk)
+	if !hasThumb && rec.VideoCodec != "" && s.tc != nil {
+		s.scheduleThumbnail(rec, ak, sk)
 	}
 
 	return rec, http.StatusOK, ""
 }
 
-func (s *Server) hasReadyManifest(ctx context.Context, s3c *TenantS3, bucket, etag, mode string) bool {
-	return s3c.Exists(ctx, bucket, fmt.Sprintf("%s/%s/%s/manifest.mpd", s.cfg.DerivedPrefix, etag, ModeSubDir(mode)))
+func (s *Server) scheduleThumbnail(rec *MediaRecord, ak, sk string) {
+	dedupKey := rec.Bucket + "|" + rec.ETag
+	s.thumbMu.Lock()
+	if s.thumbInFlight[dedupKey] {
+		s.thumbMu.Unlock()
+		return
+	}
+	select {
+	case s.thumbSem <- struct{}{}:
+		s.thumbInFlight[dedupKey] = true
+		s.thumbMu.Unlock()
+	default:
+		// Concurrency limit reached; skip background thumbnail rather than starving API CPU
+		s.thumbMu.Unlock()
+		return
+	}
+
+	cp := *rec
+	go func(mediaCopy MediaRecord, keyA, keyS string) {
+		defer func() {
+			s.thumbMu.Lock()
+			delete(s.thumbInFlight, dedupKey)
+			s.thumbMu.Unlock()
+			<-s.thumbSem
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		bgS3, err := s.s3f.ForCreds(bgCtx, keyA, keyS)
+		if err != nil {
+			return
+		}
+		if err := s.tc.ExtractThumbnail(bgCtx, bgS3, &mediaCopy); err != nil {
+			log.Printf("[gateway/thumb] warning bucket=%s etag=%s: %s", sanitizeLogValue(mediaCopy.Bucket), sanitizeLogValue(mediaCopy.ETag), scrubPresignedURLs(err.Error()))
+		}
+	}(cp, ak, sk)
+}
+
+// findReadyRev checks for a ready manifest under either versioned ({mode}/{rev}/manifest.mpd) or legacy ({mode}/manifest.mpd) layout.
+func (s *Server) findReadyRev(ctx context.Context, s3c *TenantS3, bucket, etag, mode string) (string, bool) {
+	basePrefix := fmt.Sprintf("%s/%s/%s/", s.cfg.DerivedPrefix, etag, ModeSubDir(mode))
+	objs, err := s3c.ListObjects(ctx, bucket, basePrefix)
+	if err == nil {
+		bestRev := ""
+		var bestMod time.Time
+		foundVersioned := false
+		foundLegacy := false
+		for _, o := range objs {
+			rel := strings.TrimPrefix(o.Key, basePrefix)
+			if rel == "manifest.mpd" {
+				foundLegacy = true
+				continue
+			}
+			if strings.HasSuffix(rel, "/manifest.mpd") {
+				rev := strings.TrimSuffix(rel, "/manifest.mpd")
+				if rev != "" && !strings.Contains(rev, "/") {
+					if !foundVersioned || o.LastModified.After(bestMod) {
+						bestRev = rev
+						bestMod = o.LastModified
+						foundVersioned = true
+					}
+				}
+			}
+		}
+		if foundVersioned {
+			return bestRev, true
+		}
+		if foundLegacy {
+			return "", true
+		}
+		return "", false
+	}
+	// Fallback if ListObjects failed: probe legacy manifest path directly
+	if s3c.Exists(ctx, bucket, basePrefix+"manifest.mpd") {
+		return "", true
+	}
+	return "", false
 }
 
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
@@ -284,8 +378,8 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		ViewerID  string `json:"viewer_id"` // optional per-end-user resume tracking
 		TTLSec    int    `json:"ttl_sec"`   // optional token & presign TTL (60..86400)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json body")
+	if status, msg := decodeJSONBody(w, r, &req); status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
 	bucket, key, err := s.validateObjectInput(req.Bucket, req.ObjectKey)
@@ -337,6 +431,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	type playStreamResp struct {
 		Mode         string      `json:"mode"`
 		Status       string      `json:"status"`
+		Rev          string      `json:"rev,omitempty"`
 		DashURL      string      `json:"dash_url"`
 		HLSURL       string      `json:"hls_url"`
 		Encoder      string      `json:"encoder,omitempty"`
@@ -350,12 +445,13 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	readyFlags := map[string]bool{}
 	for _, mName := range []string{"h264", "h265", "remux"} {
 		if sst, ok := rec.Streams[mName]; ok && sst.Status == "ready" {
-			dir := ModeSubDir(mName)
+			sub := StreamSubPath(mName, sst.Rev)
 			readyStreams[mName] = playStreamResp{
 				Mode:         mName,
 				Status:       "ready",
-				DashURL:      fmt.Sprintf("%s/api/p/%s/%s/manifest.mpd", base, token, dir),
-				HLSURL:       fmt.Sprintf("%s/api/p/%s/%s/master.m3u8", base, token, dir),
+				Rev:          sst.Rev,
+				DashURL:      fmt.Sprintf("%s/api/p/%s/%s/manifest.mpd", base, token, sub),
+				HLSURL:       fmt.Sprintf("%s/api/p/%s/%s/master.m3u8", base, token, sub),
 				Encoder:      sst.Encoder,
 				WorkerID:     sst.WorkerID,
 				Resolutions:  sst.Resolutions,
@@ -460,8 +556,8 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 		Resolutions []string `json:"resolutions"` // subset of ["original", "1080p", "720p", "360p"]
 		Force       bool     `json:"force"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json body")
+	if status, msg := decodeJSONBody(w, r, &req); status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
 	bucket, key, err := s.validateObjectInput(req.Bucket, req.ObjectKey)
@@ -547,8 +643,8 @@ func (s *Server) handleTranscodeStatus(w http.ResponseWriter, r *http.Request) {
 		ObjectKey string `json:"object_key"`
 		Mode      string `json:"mode"` // optional: filter top-level fields to h264 | h265 | remux
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json body")
+	if status, msg := decodeJSONBody(w, r, &req); status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
 	bucket, key, err := s.validateObjectInput(req.Bucket, req.ObjectKey)
@@ -637,8 +733,8 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		ETag      string `json:"etag"`
 		Mode      string `json:"mode"` // optional: "" or "all" deletes everything; "h264"|"h265"|"remux" deletes only that codec dir
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json body")
+	if status, msg := decodeJSONBody(w, r, &req); status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
 	bucket := strings.TrimSpace(req.Bucket)
@@ -666,6 +762,7 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 
 	etag := CleanETag(req.ETag)
 	var existing *MediaRecord
+	headMatched := false
 	if key != "" {
 		if rec, err := s.db.Get(bucket, key); err == nil {
 			existing = rec
@@ -675,6 +772,7 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		} else if etag == "" {
 			if info, herr := s3c.HeadObject(r.Context(), bucket, key); herr == nil {
 				etag = info.ETag
+				headMatched = true
 			}
 		}
 	}
@@ -688,10 +786,29 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Verify caller-supplied raw etag corresponds to an indexed record in this bucket (or live HeadObject match)
+	if existing == nil && !headMatched {
+		cnt, cerr := s.db.CountByETag(bucket, etag)
+		if cerr != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to verify derived etag ownership")
+			return
+		}
+		if cnt == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"deleted_index": false,
+				"gc_objects":    0,
+				"message":       "no indexed derived media matches bucket and etag",
+			})
+			return
+		}
+	}
+
 	// Selective per-codec cleanup
 	if modeFilter != "" && modeFilter != "all" {
 		normMode := NormalizeMode(modeFilter)
-		_ = s.db.CancelActiveJobs(r.Context(), bucket, etag, normMode)
+		if err := s.db.CancelActiveJobs(r.Context(), bucket, etag, normMode); err != nil {
+			log.Printf("[gateway/delete] cancel active jobs warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
+		}
 		prefix := fmt.Sprintf("%s/%s/%s/", s.cfg.DerivedPrefix, etag, ModeSubDir(normMode))
 		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
 		if derr != nil {
@@ -699,7 +816,9 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, em)
 			return
 		}
-		_, _ = s.db.RemoveStreamState(bucket, etag, normMode)
+		if _, err := s.db.RemoveStreamState(bucket, etag, normMode); err != nil {
+			log.Printf("[gateway/delete] remove stream state warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"bucket":        bucket,
 			"etag":          etag,
@@ -711,7 +830,9 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Full cleanup (source deleted or clearing all derived artifacts)
-	_ = s.db.CancelActiveJobs(r.Context(), bucket, etag, "all")
+	if err := s.db.CancelActiveJobs(r.Context(), bucket, etag, "all"); err != nil {
+		log.Printf("[gateway/delete] cancel all active jobs warning bucket=%s etag=%s: %v", sanitizeLogValue(bucket), sanitizeLogValue(etag), err)
+	}
 	deletedIndex := false
 	if existing != nil {
 		if err := s.db.Delete(existing.ID); err == nil {
@@ -720,7 +841,12 @@ func (s *Server) handleDeleteDerived(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gcCount := 0
-	if n, err := s.db.CountByETag(bucket, etag); err == nil && n == 0 {
+	remCount, cerr := s.db.CountByETag(bucket, etag)
+	if cerr != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to verify remaining etag references")
+		return
+	}
+	if remCount == 0 {
 		prefix := fmt.Sprintf("%s/%s/", s.cfg.DerivedPrefix, etag)
 		del, derr := s3c.DeletePrefix(r.Context(), bucket, prefix)
 		if derr != nil {
@@ -754,8 +880,8 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 		Position  float64 `json:"position"`
 		Duration  float64 `json:"duration"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json body")
+	if status, msg := decodeJSONBody(w, r, &req); status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
 	bucket, key, err := s.validateObjectInput(req.Bucket, req.ObjectKey)
@@ -788,11 +914,25 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isAllowedDerivedPath(subPath string) bool {
+	switch strings.ToLower(filepath.Ext(subPath)) {
+	case ".mpd", ".m3u8", ".m4s", ".mp4", ".vtt", ".jpg", ".jpeg":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.PathValue("token"))
 	subPath := strings.TrimPrefix(path.Clean("/"+r.PathValue("path")), "/")
 	if token == "" || subPath == "" || strings.Contains(subPath, "..") {
 		writeErr(w, http.StatusBadRequest, "invalid play path")
+		return
+	}
+	// Strict allowlist prevents same-origin stored XSS via tenant-uploaded HTML/SVG/JS files under .stream-media/
+	if !isAllowedDerivedPath(subPath) {
+		writeErr(w, http.StatusNotFound, "derived media asset not found")
 		return
 	}
 
@@ -809,6 +949,42 @@ func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := fmt.Sprintf("%s/%s/%s", s.cfg.DerivedPrefix, payload.ETag, subPath)
+	ext := strings.ToLower(filepath.Ext(subPath))
+
+	setDerivedHeaders := func(etag string, contentLen int64, hasLen bool, lastMod time.Time) {
+		// Always enforce gateway MIME type (never trust S3 object Content-Type metadata)
+		w.Header().Set("Content-Type", mimeForDerived(subPath))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("Accept-Ranges", "bytes")
+		if ext == ".m4s" || ext == ".jpg" || ext == ".jpeg" || ext == ".vtt" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+		}
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		if hasLen {
+			w.Header().Set("Content-Length", strconv.FormatInt(contentLen, 10))
+		}
+		if !lastMod.IsZero() {
+			w.Header().Set("Last-Modified", lastMod.UTC().Format(http.TimeFormat))
+		}
+	}
+
+	if r.Method == http.MethodHead {
+		info, err := s3c.HeadObject(r.Context(), payload.Bucket, key)
+		if err != nil {
+			code, em := ClassifyS3Error(err)
+			writeErr(w, code, em)
+			return
+		}
+		setDerivedHeaders(info.ETag, info.Size, true, info.LastModified)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
 	rangeHdr := r.Header.Get("Range")
 	out, err := s3c.GetObject(r.Context(), payload.Bucket, key, rangeHdr)
 	if err != nil {
@@ -818,36 +994,35 @@ func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer out.Body.Close()
 
-	ct := aws.ToString(out.ContentType)
-	if ct == "" || ct == "application/octet-stream" {
-		ct = mimeForDerived(key)
+	var cl int64
+	hasLen := out.ContentLength != nil
+	if hasLen {
+		cl = aws.ToInt64(out.ContentLength)
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Accept-Ranges", "bytes")
-
-	ext := strings.ToLower(filepath.Ext(subPath))
-	if ext == ".m4s" || ext == ".jpg" || ext == ".vtt" {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
-		w.Header().Set("Cache-Control", "public, max-age=300")
+	var lastMod time.Time
+	if out.LastModified != nil {
+		lastMod = *out.LastModified
 	}
-	if out.ETag != nil {
-		w.Header().Set("ETag", aws.ToString(out.ETag))
-	}
-	if out.ContentLength != nil {
-		w.Header().Set("Content-Length", strconv.FormatInt(aws.ToInt64(out.ContentLength), 10))
-	}
+	setDerivedHeaders(aws.ToString(out.ETag), cl, hasLen, lastMod)
 	if rangeHdr != "" && out.ContentRange != nil {
 		w.Header().Set("Content-Range", aws.ToString(out.ContentRange))
 		w.WriteHeader(http.StatusPartialContent)
 	} else {
 		w.WriteHeader(http.StatusOK)
 	}
-
-	if r.Method == http.MethodHead {
-		return
-	}
 	_, _ = io.Copy(w, out.Body)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "request body too large (max 64KB)"
+		}
+		return http.StatusBadRequest, "invalid json body"
+	}
+	return 0, ""
 }
 
 func (s *Server) baseURL(r *http.Request) string {
@@ -865,9 +1040,35 @@ func (s *Server) baseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-func withCORS(next http.Handler) http.Handler {
+func withRecovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[gateway/panic] %s %s panic=%v\n%s", r.Method, sanitizeLogValue(r.URL.Path), rec, debug.Stack())
+				writeErr(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withCORS(allowedOrigins []string, next http.Handler) http.Handler {
+	allowAll := len(allowedOrigins) == 0
+	allowedMap := make(map[string]bool, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		if o == "*" {
+			allowAll = true
+		} else {
+			allowedMap[o] = true
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if allowAll {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin := r.Header.Get("Origin"); origin != "" && allowedMap[origin] {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-S3-Access-Key, X-S3-Secret-Key")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag")

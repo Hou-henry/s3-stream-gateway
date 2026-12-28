@@ -55,6 +55,8 @@ func main() {
 			Addr:              cfg.ListenAddr,
 			Handler:           srv.Handler(),
 			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 		}
 		go func() {
 			display := cfg.ListenAddr
@@ -77,6 +79,10 @@ func main() {
 				Addr:              cfg.WorkerHealthAddr,
 				Handler:           tc.WorkerHealthHandler(),
 				ReadHeaderTimeout: 5 * time.Second,
+				ReadTimeout:       10 * time.Second,
+				WriteTimeout:      15 * time.Second,
+				IdleTimeout:       60 * time.Second,
+				MaxHeaderBytes:    16 << 10,
 			}
 			go func() {
 				log.Printf("[gateway/worker] health probe listening on %s (/healthz)", cfg.WorkerHealthAddr)

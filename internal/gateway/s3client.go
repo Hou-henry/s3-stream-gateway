@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,15 +13,20 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+)
+
+const (
+	s3ClientCacheTTL        = 5 * time.Minute
+	s3ClientCacheMaxEntries = 256
 )
 
 type ObjectInfo struct {
@@ -30,13 +37,24 @@ type ObjectInfo struct {
 	LastModified time.Time
 }
 
+type cachedTenantS3 struct {
+	client    *TenantS3
+	expiresAt time.Time
+}
+
 type S3Factory struct {
-	cfg            *Config
+	cfg        *Config
+	httpClient *http.Client
+
+	mu             sync.RWMutex
 	activeEndpoint string
-	httpClient     *http.Client
+	lastFailoverAt time.Time
+	clientCache    map[string]cachedTenantS3
 }
 
 type TenantS3 struct {
+	factory        *S3Factory
+	endpoint       string
 	internalS3     *s3.Client
 	internalSigner *s3.PresignClient
 	publicSigner   *s3.PresignClient
@@ -50,16 +68,20 @@ func NewS3Factory(cfg *Config) *S3Factory {
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	active := cfg.S3Endpoints[0]
-	for _, ep := range cfg.S3Endpoints {
-		if tcpReachable(ep, 2*time.Second) {
-			active = ep
-			break
+	active := ""
+	if len(cfg.S3Endpoints) > 0 {
+		active = cfg.S3Endpoints[0]
+		for _, ep := range cfg.S3Endpoints {
+			if tcpReachable(ep, 2*time.Second) {
+				active = ep
+				break
+			}
+			log.Printf("[gateway/s3] endpoint %s unreachable during startup probe", ep)
 		}
-		log.Printf("[gateway/s3] endpoint %s unreachable during startup probe", ep)
 	}
 	log.Printf("[gateway/s3] active internal S3 endpoint: %s (public presign: %s)", active, cfg.S3PublicEndpoint)
 
@@ -67,56 +89,138 @@ func NewS3Factory(cfg *Config) *S3Factory {
 		cfg:            cfg,
 		activeEndpoint: active,
 		httpClient:     &http.Client{Transport: tr},
+		clientCache:    make(map[string]cachedTenantS3, 32),
 	}
 }
 
-func (f *S3Factory) ActiveEndpoint() string { return f.activeEndpoint }
-func (f *S3Factory) Endpoints() []string    { return f.cfg.S3Endpoints }
+func (f *S3Factory) ActiveEndpoint() string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.activeEndpoint
+}
 
-func (f *S3Factory) ForCreds(ctx context.Context, ak, sk string) (*TenantS3, error) {
+func (f *S3Factory) Endpoints() []string { return f.cfg.S3Endpoints }
+
+// maybeFailover probes configured backup S3 endpoints when a network/transport error occurs.
+func (f *S3Factory) maybeFailover(failedEP string, err error) {
+	if err == nil || len(f.cfg.S3Endpoints) <= 1 || !isTransportError(err) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.activeEndpoint != failedEP || time.Since(f.lastFailoverAt) < 3*time.Second {
+		return
+	}
+	for _, ep := range f.cfg.S3Endpoints {
+		if ep == failedEP {
+			continue
+		}
+		if tcpReachable(ep, 1500*time.Millisecond) {
+			log.Printf("[gateway/s3] failover internal S3 endpoint: %s -> %s", failedEP, ep)
+			f.activeEndpoint = ep
+			f.lastFailoverAt = time.Now()
+			f.clientCache = make(map[string]cachedTenantS3, 32)
+			return
+		}
+	}
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) && respErr.Response != nil && respErr.HTTPStatusCode() > 0 {
+		return false // received an actual HTTP response from S3
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "no such host") ||
+		strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "eof")
+}
+
+func (f *S3Factory) ForCreds(_ context.Context, ak, sk string) (*TenantS3, error) {
 	if strings.TrimSpace(ak) == "" || strings.TrimSpace(sk) == "" {
 		return nil, fmt.Errorf("missing S3 credentials")
 	}
-	intCli, err := f.buildClient(ctx, f.activeEndpoint, ak, sk)
-	if err != nil {
-		return nil, err
-	}
+
+	activeEP := f.ActiveEndpoint()
 	pubEP := f.cfg.S3PublicEndpoint
 	if pubEP == "" {
-		pubEP = f.activeEndpoint
+		pubEP = activeEP
 	}
+
+	h := sha256.Sum256([]byte(activeEP + "|" + pubEP + "|" + ak + "|" + sk))
+	cacheKey := hex.EncodeToString(h[:16])
+	now := time.Now()
+
+	f.mu.RLock()
+	if ent, ok := f.clientCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+		f.mu.RUnlock()
+		return ent.client, nil
+	}
+	f.mu.RUnlock()
+
+	intCli := f.buildClient(activeEP, ak, sk)
 	pubCli := intCli
-	if pubEP != f.activeEndpoint {
-		pubCli, err = f.buildClient(ctx, pubEP, ak, sk)
-		if err != nil {
-			return nil, err
-		}
+	if pubEP != activeEP {
+		pubCli = f.buildClient(pubEP, ak, sk)
 	}
-	return &TenantS3{
+	cli := &TenantS3{
+		factory:        f,
+		endpoint:       activeEP,
 		internalS3:     intCli,
 		internalSigner: s3.NewPresignClient(intCli),
 		publicSigner:   s3.NewPresignClient(pubCli),
-	}, nil
+	}
+
+	f.mu.Lock()
+	if len(f.clientCache) >= s3ClientCacheMaxEntries {
+		for k, v := range f.clientCache {
+			if !now.Before(v.expiresAt) {
+				delete(f.clientCache, k)
+			}
+		}
+		if len(f.clientCache) >= s3ClientCacheMaxEntries {
+			f.clientCache = make(map[string]cachedTenantS3, 32)
+		}
+	}
+	f.clientCache[cacheKey] = cachedTenantS3{
+		client:    cli,
+		expiresAt: now.Add(s3ClientCacheTTL),
+	}
+	f.mu.Unlock()
+
+	return cli, nil
 }
 
-func (f *S3Factory) buildClient(ctx context.Context, endpoint, ak, sk string) (*s3.Client, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(
-		ctx,
-		awsconfig.WithRegion(f.cfg.S3Region),
-		awsconfig.WithHTTPClient(f.httpClient),
-		awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(ak, sk, ""),
-		),
-	)
-	if err != nil {
-		return nil, err
+// buildClient builds an S3 client directly in memory without reading environment variables or ~/.aws files.
+func (f *S3Factory) buildClient(endpoint, ak, sk string) *s3.Client {
+	region := f.cfg.S3Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	awsCfg := aws.Config{
+		Region:      region,
+		HTTPClient:  f.httpClient,
+		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
 	}
 	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = f.cfg.S3UsePathStyle
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
-	}), nil
+	})
 }
 
 func tcpReachable(rawURL string, timeout time.Duration) bool {
@@ -144,24 +248,28 @@ func CleanETag(raw string) string {
 	return strings.Trim(strings.TrimSpace(raw), `"`)
 }
 
-// ClassifyS3Error maps S3 IAM / NotFound errors to clean HTTP status codes without leaking credentials.
+// ClassifyS3Error maps S3 IAM / NotFound / Range errors to clean HTTP status codes without leaking credentials.
 func ClassifyS3Error(err error) (int, string) {
 	if err == nil {
 		return http.StatusOK, ""
 	}
 	var respErr *smithyhttp.ResponseError
 	if errors.As(err, &respErr) {
-		code := respErr.HTTPStatusCode()
-		switch code {
+		switch respErr.HTTPStatusCode() {
 		case http.StatusForbidden, http.StatusUnauthorized:
 			return http.StatusForbidden, "S3 access denied (invalid credentials or no bucket permission)"
 		case http.StatusNotFound:
 			return http.StatusNotFound, "S3 bucket or object not found"
+		case http.StatusRequestedRangeNotSatisfiable:
+			return http.StatusRequestedRangeNotSatisfiable, "requested range not satisfiable"
 		}
 	}
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
 		ec := strings.ToLower(apiErr.ErrorCode())
+		if strings.Contains(ec, "invalidrange") {
+			return http.StatusRequestedRangeNotSatisfiable, "requested range not satisfiable"
+		}
 		if strings.Contains(ec, "accessdenied") || strings.Contains(ec, "invalidaccesskey") || strings.Contains(ec, "signature") {
 			return http.StatusForbidden, "S3 access denied (" + apiErr.ErrorCode() + ")"
 		}
@@ -169,20 +277,20 @@ func ClassifyS3Error(err error) (int, string) {
 			return http.StatusNotFound, "S3 resource not found (" + apiErr.ErrorCode() + ")"
 		}
 	}
-	msg := err.Error()
-	if strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "accessdenied") {
-		return http.StatusForbidden, "S3 access denied"
-	}
-	if strings.Contains(msg, "404") || strings.Contains(strings.ToLower(msg), "notfound") {
-		return http.StatusNotFound, "S3 object or bucket not found"
-	}
 	return http.StatusBadGateway, "S3 request failed"
+}
+
+func (c *TenantS3) onErr(err error) {
+	if err != nil && c.factory != nil {
+		c.factory.maybeFailover(c.endpoint, err)
+	}
 }
 
 func (c *TenantS3) HeadBucket(ctx context.Context, bucket string) error {
 	_, err := c.internalS3.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: aws.String(bucket),
 	})
+	c.onErr(err)
 	return err
 }
 
@@ -192,6 +300,7 @@ func (c *TenantS3) HeadObject(ctx context.Context, bucket, key string) (*ObjectI
 		Key:    aws.String(key),
 	})
 	if err != nil {
+		c.onErr(err)
 		return nil, err
 	}
 	return &ObjectInfo{
@@ -216,7 +325,12 @@ func (c *TenantS3) GetObject(ctx context.Context, bucket, key, rangeHeader strin
 	if rangeHeader != "" {
 		in.Range = aws.String(rangeHeader)
 	}
-	return c.internalS3.GetObject(ctx, in)
+	out, err := c.internalS3.GetObject(ctx, in)
+	if err != nil {
+		c.onErr(err)
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *TenantS3) PutObject(ctx context.Context, bucket, key, contentType string, body io.Reader, size int64) (string, error) {
@@ -233,6 +347,7 @@ func (c *TenantS3) PutObject(ctx context.Context, bucket, key, contentType strin
 	}
 	res, err := c.internalS3.PutObject(ctx, in)
 	if err != nil {
+		c.onErr(err)
 		return "", err
 	}
 	return CleanETag(aws.ToString(res.ETag)), nil
@@ -261,6 +376,7 @@ func (c *TenantS3) ListObjects(ctx context.Context, bucket, prefix string) ([]Ob
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
+			c.onErr(err)
 			return nil, err
 		}
 		for _, obj := range page.Contents {
@@ -280,6 +396,7 @@ func (c *TenantS3) DeleteObject(ctx context.Context, bucket, key string) error {
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
+	c.onErr(err)
 	return err
 }
 
