@@ -1059,6 +1059,7 @@ func (t *Transcoder) runJob(ctx context.Context, job *TranscodeJobRecord, m *Med
 	if job.Mode == "h265" || (isRemux && srcIsHEVC) {
 		normalizeHEVCManifests(cmafDir)
 	}
+	normalizeHLSManifests(cmafDir)
 
 	// Single-pass multi-track WebVTT subtitle extraction (avoids re-reading full source N times)
 	var missingSubs []probe.SubtitleTrack
@@ -1202,9 +1203,10 @@ func (t *Transcoder) buildEncoderArgs(idx int, mode, encoder string, r Rendition
 }
 
 var (
-	reBareMPDHevc = regexp.MustCompile(`codecs="(hvc1|hev1)"`)
-	reBareHLSHevc = regexp.MustCompile(`CODECS="(hvc1|hev1)([,"])`)
-	reQuerySecret = regexp.MustCompile(`\?[^\s"'<>]+`)
+	reBareMPDHevc     = regexp.MustCompile(`codecs="(hvc1|hev1)"`)
+	reBareHLSHevc     = regexp.MustCompile(`CODECS="(hvc1|hev1)([,"])`)
+	reHLSVersionBelow = regexp.MustCompile(`(?m)^#EXT-X-VERSION:[1-6][ \t]*$`)
+	reQuerySecret     = regexp.MustCompile(`\?[^\s"'<>]+`)
 )
 
 func normalizeHEVCManifests(cmafDir string) {
@@ -1216,6 +1218,101 @@ func normalizeHEVCManifests(cmafDir string) {
 	if b, err := os.ReadFile(m3u8Path); err == nil {
 		_ = os.WriteFile(m3u8Path, []byte(reBareHLSHevc.ReplaceAllString(string(b), `CODECS="hvc1.1.6.L120.90$2`)), 0o644)
 	}
+}
+
+// normalizeHLSManifests aligns FFmpeg's CMAF HLS playlists with RFC 8216 & Apple HLS Authoring Spec
+// (Safari / AVFoundation):
+//   - master.m3u8: adds #EXT-X-INDEPENDENT-SEGMENTS and pairs DEFAULT=YES with AUTOSELECT=YES on #EXT-X-MEDIA.
+//   - media playlists (*.m3u8): upgrades #EXT-X-VERSION to 7 when fMP4 #EXT-X-MAP is present and ensures
+//     #EXT-X-PLAYLIST-TYPE:VOD is declared.
+// Safe to call repeatedly (idempotent).
+func normalizeHLSManifests(cmafDir string) {
+	entries, err := os.ReadDir(cmafDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".m3u8") {
+			continue
+		}
+		p := filepath.Join(cmafDir, e.Name())
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		orig := string(b)
+		var out string
+		if strings.EqualFold(e.Name(), "master.m3u8") {
+			out = normalizeMasterHLS(orig)
+		} else {
+			out = normalizeMediaHLS(orig)
+		}
+		if out != orig {
+			_ = os.WriteFile(p, []byte(out), 0o644)
+		}
+	}
+}
+
+func normalizeMasterHLS(content string) string {
+	s := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	hasIndep := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "#EXT-X-INDEPENDENT-SEGMENTS" {
+			hasIndep = true
+		}
+		if strings.HasPrefix(line, "#EXT-X-MEDIA:") && strings.Contains(line, "DEFAULT=YES") && !strings.Contains(line, "AUTOSELECT=") {
+			lines[i] = strings.Replace(line, "DEFAULT=YES", "DEFAULT=YES,AUTOSELECT=YES", 1)
+		}
+	}
+	if !hasIndep {
+		lines = insertHLSTagAfterHeader(lines, "#EXT-X-INDEPENDENT-SEGMENTS")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func normalizeMediaHLS(content string) string {
+	s := strings.ReplaceAll(content, "\r\n", "\n")
+	hasMap := strings.Contains(s, "#EXT-X-MAP:")
+	if hasMap {
+		if reHLSVersionBelow.MatchString(s) {
+			s = reHLSVersionBelow.ReplaceAllString(s, "#EXT-X-VERSION:7")
+		} else if !strings.Contains(s, "#EXT-X-VERSION:") {
+			lines := insertHLSTagAfterHeader(strings.Split(s, "\n"), "#EXT-X-VERSION:7")
+			s = strings.Join(lines, "\n")
+		}
+	}
+	if !strings.Contains(s, "#EXT-X-PLAYLIST-TYPE:") {
+		lines := insertHLSTagAfterHeader(strings.Split(s, "\n"), "#EXT-X-PLAYLIST-TYPE:VOD")
+		s = strings.Join(lines, "\n")
+	}
+	return s
+}
+
+func insertHLSTagAfterHeader(lines []string, tag string) []string {
+	insertIdx := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "#EXT-X-VERSION:") {
+			insertIdx = i + 1
+			break
+		}
+	}
+	if insertIdx < 0 {
+		for i, line := range lines {
+			if strings.TrimSpace(line) == "#EXTM3U" {
+				insertIdx = i + 1
+				break
+			}
+		}
+	}
+	if insertIdx < 0 {
+		return append([]string{tag}, lines...)
+	}
+	out := make([]string, 0, len(lines)+1)
+	out = append(out, lines[:insertIdx]...)
+	out = append(out, tag)
+	out = append(out, lines[insertIdx:]...)
+	return out
 }
 
 func scrubPresignedURLs(s string) string {
@@ -1240,9 +1337,7 @@ func mimeForDerived(name string) string {
 		return "application/dash+xml"
 	case ".m3u8":
 		return "application/vnd.apple.mpegurl"
-	case ".m4s":
-		return "video/iso.segment"
-	case ".mp4":
+	case ".m4s", ".mp4":
 		return "video/mp4"
 	case ".vtt":
 		return "text/vtt; charset=utf-8"

@@ -2,6 +2,9 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
+  <meta name="renderer" content="webkit" />
+  <meta name="force-rendering" content="webkit" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>S3 Stream Gateway — 在线接口文档与调试台</title>
   <style>
@@ -145,6 +148,8 @@
     .resp-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; font-size: 12px; }
     .ep-path { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; }
     .warn-note { padding: 10px 12px; border-radius: 8px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.32); font-size: 12.5px; margin-top: 10px; }
+    .compat-banner { display: none; max-width: 1400px; margin: 12px auto 0; padding: 12px 18px; border-radius: 10px; background: rgba(244,63,94,0.16); border: 1px solid rgba(244,63,94,0.52); color: var(--fg); font-size: 13px; line-height: 1.65; }
+    .compat-banner strong { color: var(--red); }
     .shared-ctx { padding: 12px 14px; border-radius: 10px; background: var(--surface2); border: 1px solid var(--border); margin-bottom: 14px; }
     .shared-ctx-title { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .ep-tabs { display: flex; gap: 6px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 12px; }
@@ -169,7 +174,7 @@
     <div class="brand">
       <div class="logo">S3</div>
       <div>
-        <h1>S3 Stream Gateway — 在线接口文档与调试台 (v3.0 HA)</h1>
+        <h1>S3 Stream Gateway — 在线接口文档与调试台 (v3.2 HA)</h1>
         <div class="sub mono" id="base-url-sub">Loading...</div>
       </div>
     </div>
@@ -180,11 +185,14 @@
     </div>
   </header>
 
+  <div id="compat-banner" class="compat-banner" role="alert"></div>
+
   <div class="layout">
     <aside class="sidebar">
       <div class="nav-title">接入指南</div>
       <a class="nav-link" href="#quickstart">3 步快速接入</a>
       <a class="nav-link" href="#playground">在线调试台 (Try It Out)</a>
+      <a class="nav-link" href="#browser-matrix">跨浏览器支持矩阵</a>
       <a class="nav-link" href="#sdk-examples">业务端调用示例</a>
       <div class="nav-title">REST 接口参考</div>
       <a class="nav-link" href="#ep-health"><span class="m-badge m-GET">GET</span> /api/health</a>
@@ -305,8 +313,8 @@
               <input class="input mono" id="ep-play-viewer" value="demo-user" />
             </div>
             <div class="field">
-              <label>ttl_sec（令牌有效期 60~86400s）</label>
-              <input class="input mono" id="ep-play-ttl" type="number" min="60" max="86400" value="7200" />
+              <label>ttl_sec（令牌有效期 60~14400s）</label>
+              <input class="input mono" id="ep-play-ttl" type="number" min="60" max="14400" value="7200" />
             </div>
           </div>
           <div class="ep-pane-foot">
@@ -511,7 +519,7 @@
           </div>
 
           <div class="player-alert" id="pg-player-alert"></div>
-          <video id="pg-video" controls playsinline></video>
+          <video id="pg-video" controls playsinline webkit-playsinline x5-playsinline disablePictureInPicture controlsList="nodownload"></video>
 
           <div class="stats-bar mono">
             <div class="stats-items" id="pg-stats-items">
@@ -545,7 +553,7 @@
             <tr><td class="mono">bucket / object_key</td><td class="mono">string</td><td>是</td><td>业务方自有 S3 Bucket 与视频对象 Key</td></tr>
             <tr><td class="mono">codec</td><td class="mono">string</td><td>否</td><td>直接指定播放编码：<code>h264</code> / <code>h265</code> / <code>remux</code>（指定后精准命中该编码，未转码返回 <code>needs_transcode</code>）；省略时优先返回已就绪转码流，尚未转码且源片浏览器可播时自动走 <code>direct</code> 原画直通</td></tr>
             <tr><td class="mono">viewer_id</td><td class="mono">string</td><td>否</td><td>终端用户 ID，用于按用户区分观看断点</td></tr>
-            <tr><td class="mono">ttl_sec</td><td class="mono">int</td><td>否</td><td>链接与令牌有效期（60~86400s，默认 7200s）</td></tr>
+            <tr><td class="mono">ttl_sec</td><td class="mono">int</td><td>否</td><td>链接与令牌有效期（60~14400s，默认 7200s，受服务端 <code>MAX_PLAY_TTL</code> 封顶）</td></tr>
           </tbody>
         </table>
       </section>
@@ -584,6 +592,71 @@
         <p class="muted" style="margin:0;">终端无状态数据面（无需任何鉴权 Header）。解密 AES-256-GCM 令牌并锁定 <code>{bucket}/.stream-media/{etag}/*</code>，支持 HTTP 206 Range 与 <code>.m4s/.jpg/.vtt</code> 1 年 <code>immutable</code> 强缓存。</p>
       </section>
 
+      <section class="card" id="browser-matrix">
+        <h2>跨浏览器播放兼容矩阵与接入注意</h2>
+        <p class="muted" style="margin:0 0 10px;">
+          本网关对同一视频生成 CMAF（<code>dash_url</code> + <code>hls_url</code> 共用 <code>video/mp4</code> fMP4 分片），前端应按终端能力选择协议与编码，切勿直接将 <code>.mpd</code> / <code>.m3u8</code> 粘贴至 Chrome / Edge / Firefox / 360 地址栏打开。
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>终端 / 浏览器</th>
+              <th>推荐协议与播放器</th>
+              <th>H.264</th>
+              <th>H.265 (HEVC)</th>
+              <th>接入与兼容注意事项</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Chrome / Edge</strong>（Chromium）</td>
+              <td><code>dash_url</code>（Shaka / dash.js）或 <code>hls_url</code>（hls.js）</td>
+              <td>完全支持</td>
+              <td>Chrome 107+ / Edge（需系统硬解支持）</td>
+              <td>地址栏与原生 <code>&lt;video src&gt;</code> 均不支持 <code>.mpd/.m3u8</code>，必须通过前端 MSE 播放器加载；未检测到 HEVC 硬解时回退 <code>h264</code>。</td>
+            </tr>
+            <tr>
+              <td><strong>Firefox</strong></td>
+              <td><code>dash_url</code>（Shaka / dash.js）或 <code>hls_url</code>（hls.js）</td>
+              <td>完全支持</td>
+              <td>多数环境不支持</td>
+              <td>同样不支持地址栏或原生 <code>&lt;video&gt;</code> 直播清单；需通过 MSE 播放器加载，并保持 <strong>H.264 兜底</strong>。</td>
+            </tr>
+            <tr>
+              <td><strong>macOS Safari</strong></td>
+              <td><code>hls_url</code>（原生 <code>&lt;video src&gt;</code>）或 Shaka DASH</td>
+              <td>完全支持</td>
+              <td>完全支持（<code>hvc1</code> 硬解）</td>
+              <td>原生支持 fMP4 HLS（依赖 <code>video/mp4</code> 分片 MIME 与 <code>#EXT-X-VERSION:7</code> / <code>VOD</code> / <code>INDEPENDENT-SEGMENTS</code>）；若页面需要手动清晰度锁档可选 Shaka DASH。</td>
+            </tr>
+            <tr>
+              <td><strong>iOS / iPadOS Safari</strong></td>
+              <td><code>hls_url</code>（原生 <code>&lt;video src&gt;</code>）</td>
+              <td>完全支持</td>
+              <td>完全支持（<code>hvc1</code> 硬解）</td>
+              <td>移动端优先使用 <code>hls_url</code> 原生播放，务必在 <code>&lt;video&gt;</code> 添加 <code>playsinline webkit-playsinline</code> 防止强制全屏。</td>
+            </tr>
+            <tr>
+              <td><strong>360 浏览器</strong>（极速 X / 安全浏览器）</td>
+              <td><code>dash_url</code>（Shaka）或 <code>hls_url</code>（hls.js）</td>
+              <td>完全支持（必留兜底）</td>
+              <td>极速 X 新核视硬解支持；安全版 Chromium 86 不支持</td>
+              <td>内网 IP 访问易回退 IE/Trident 兼容核：业务页 <code>&lt;head&gt;</code> 顶部须加 <code>renderer=webkit</code> / <code>force-rendering=webkit</code> / <code>X-UA-Compatible</code>；<code>&lt;video&gt;</code> 加 <code>disablePictureInPicture controlsList="nodownload"</code> 减少悬浮窗嗅探干扰；前端代码控制在 ES2020 以内。</td>
+            </tr>
+            <tr>
+              <td><strong>Android / iOS 原生 App</strong></td>
+              <td>Android: ExoPlayer / Media3（DASH/HLS）<br>iOS: AVPlayer（<code>hls_url</code>）</td>
+              <td>完全支持</td>
+              <td>支持（需设备硬解）</td>
+              <td>无需携带 S3 AK/SK，直接传短期 <code>dash_url</code> / <code>hls_url</code> 或 <code>direct_url</code> 即可。</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="warn-note">
+          <strong>存量视频提示：</strong>网关 <code>/api/p/{token}/*</code> 保持纯透传，<code>.m4s</code> 的 <code>video/mp4</code> 响应头对存量对象即刻生效；若早期已转码的 S3 历史视频缺少 <code>#EXT-X-VERSION:7</code> / <code>VOD</code> 标签导致 Safari 异常，可按需带 <code>"force": true</code> 重新触发一次 <code>POST /api/transcode</code>。
+        </div>
+      </section>
+
       <section class="card" id="sdk-examples">
         <h2>业务端代码接入示例</h2>
         <div class="tab-bar">
@@ -600,6 +673,33 @@
       </section>
     </main>
   </div>
+
+  <!-- ES5-only engine / MSE compatibility check (still executes in IE/Trident where ES6+ scripts fail to parse) -->
+  <script>
+    (function () {
+      var banner = document.getElementById("compat-banner");
+      if (!banner) return;
+      var ua = navigator.userAgent || "";
+      var isIE = !!document.documentMode || /MSIE |Trident\//i.test(ua);
+      var hasMSE = !!(window.MediaSource || window.ManagedMediaSource);
+      var hasNativeHls = false;
+      try {
+        var tv = document.createElement("video");
+        hasNativeHls = !!(tv && tv.canPlayType && tv.canPlayType("application/vnd.apple.mpegurl"));
+      } catch (e) {}
+      if (isIE) {
+        banner.innerHTML =
+          "<strong>检测到当前正处于 IE / Trident 兼容模式，无法运行在线调试台与 Shaka 播放器：</strong>" +
+          "若您使用 <strong>360 浏览器</strong>，请点击地址栏右侧的「兼容模式 / IE 图标」切换为 <strong>极速模式（WebKit / Chromium 内核）</strong>，或改用 Chrome / Edge / Firefox / Safari 访问。";
+        banner.style.display = "block";
+      } else if (!hasMSE && !hasNativeHls) {
+        banner.innerHTML =
+          "<strong>检测到当前浏览器既不支持 MSE（MediaSource）也不支持原生 HLS：</strong>" +
+          "在线 CMAF 试播将不可用（仅支持原画直通）。若使用 360 浏览器请切换至<strong>极速模式</strong>，或升级至 Chrome 86+ / Edge / Firefox / Safari。";
+        banner.style.display = "block";
+      }
+    })();
+  </script>
 
   <!-- Local self-hosted Shaka Player bundle (zero external CDN dependency) -->
   <script src="/docs/shaka-player.compiled.js"></script>
@@ -658,10 +758,11 @@
 
     function checkBrowserCapabilities() {
       const v = document.createElement("video");
+      const mseApi = window.MediaSource || window.ManagedMediaSource;
       const shakaOk = !!(window.shaka && shaka.Player && shaka.Player.isBrowserSupported());
-      const mseHevc = !!(window.MediaSource && MediaSource.isTypeSupported && (
-        MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') ||
-        MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"')
+      const mseHevc = !!(mseApi && mseApi.isTypeSupported && (
+        mseApi.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') ||
+        mseApi.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"')
       ));
       const nativeHls = !!v.canPlayType("application/vnd.apple.mpegurl");
       const nativeHevc = !!(v.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') || v.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"'));
@@ -850,15 +951,23 @@ req.Header.Set("X-S3-Secret-Key", sk)
 resp, err := http.DefaultClient.Do(req)`
       },
       web: {
-        cap: "Web 前端 — 使用 Shaka Player 播放 DASH / 切换分辨率 / 兼容 Safari HLS",
-        code: () => `async function playVideo(videoEl, playResp) {
+        cap: "Web 前端 — 跨浏览器播放（Shaka DASH + Safari/iOS 原生 HLS + 360 兼容）",
+        code: () => `<!-- 业务页 <head> 顶部添加，防止 360 内网回退 IE 兼容模式 -->
+<!-- <meta name="renderer" content="webkit" /> -->
+<!-- <meta name="force-rendering" content="webkit" /> -->
+<!-- <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" /> -->
+<!-- <video playsinline webkit-playsinline disablePictureInPicture controlsList="nodownload"></video> -->
+
+async function playVideo(videoEl, playResp) {
   if (playResp.mode === "direct") {
     videoEl.src = playResp.direct_url;
     return videoEl.play();
   }
   if (playResp.mode === "cmaf") {
+    // 1. iOS / macOS Safari 可直接使用原生 HLS（支持 H.264 与 H.265 hvc1）
+    const nativeHls = !!videoEl.canPlayType("application/vnd.apple.mpegurl");
     shaka.polyfill.installAll();
-    if (shaka.Player.isBrowserSupported() && playResp.dash_url) {
+    if (shaka.Player.isBrowserSupported() && playResp.dash_url && !(playResp.active_codec === "h265" && nativeHls)) {
       const player = new shaka.Player();
       await player.attach(videoEl);
       await player.load(playResp.dash_url);
@@ -868,7 +977,7 @@ resp, err := http.DefaultClient.Do(req)`
       // player.selectVariantTrack(tracks[0], true);
       return videoEl.play();
     }
-    if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+    if (nativeHls && playResp.hls_url) {
       videoEl.src = playResp.hls_url;
       return videoEl.play();
     }
@@ -1526,7 +1635,7 @@ resp, err := http.DefaultClient.Do(req)`
       };
       if (wantCodec) body.codec = wantCodec;
       if (viewer) body.viewer_id = viewer;
-      if (Number.isFinite(ttlRaw) && ttlRaw >= 60 && ttlRaw <= 86400) body.ttl_sec = ttlRaw;
+      if (Number.isFinite(ttlRaw) && ttlRaw >= 60 && ttlRaw <= 14400) body.ttl_sec = ttlRaw;
 
       const r = await callApi("POST", "/api/play", body);
       const box = document.getElementById("pg-preview");

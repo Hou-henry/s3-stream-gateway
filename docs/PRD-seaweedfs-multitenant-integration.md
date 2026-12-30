@@ -101,9 +101,38 @@ flowchart LR
 
 ---
 
-## 4. 部署拓扑与生产建议
+## 4. 跨浏览器支持矩阵与前端接入规范
 
-### 4.1 测试集群高可用部署（全节点已滚动热更新至 `v3.2`，旧服务不动）
+本服务一次 CMAF 转码同时产出 `dash_url`（`manifest.mpd`）与 `hls_url`（`master.m3u8`），共用同一组 fMP4 `.m4s` 分片（代理层统一返回 `Content-Type: video/mp4`），并在转码发布前自动对 HLS 清单执行 Apple RFC 8216 规范化（`master.m3u8` 补齐 `#EXT-X-INDEPENDENT-SEGMENTS` 与 `AUTOSELECT=YES`；含 `#EXT-X-MAP` 的 `media_*.m3u8` 升级至 `#EXT-X-VERSION:7` 并声明 `#EXT-X-PLAYLIST-TYPE:VOD`）。
+
+| 终端 / 浏览器 | 推荐协议与播放器 | H.264 | H.265 (HEVC) | 接入与兼容注意事项 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Chrome / Edge**（Chromium） | `dash_url`（Shaka Player / `dash.js`）或 `hls_url`（`hls.js`） | 完全支持 | Chrome 107+ / Edge（需系统硬件解码支持） | **不能**在地址栏或原生 `<video src>` 直接打开 `.mpd` / `.m3u8`，必须由前端 MSE 播放器加载；未检测到 HEVC 硬解时回退 `h264`。 |
+| **Firefox** | `dash_url`（Shaka Player / `dash.js`）或 `hls_url`（`hls.js`） | 完全支持 | 多数环境不支持 | 同样不支持原生播放 `.mpd` / `.m3u8`，必须使用 MSE 播放器，且业务侧需始终保留 **H.264 兜底**。 |
+| **macOS Safari** | `hls_url`（原生 `<video src>`）或 Shaka DASH | 完全支持 | 完全支持（`hvc1` 硬解） | 原生支持 fMP4 HLS；若前端需要手动锁分辨率可切 Shaka DASH，否则直接 `<video src={hls_url}>` 最稳。 |
+| **iOS / iPadOS Safari** | `hls_url`（原生 `<video src>`） | 完全支持 | 完全支持（`hvc1` 硬解） | 必须走 `hls_url` 原生播放，并在 `<video>` 标签添加 `playsinline webkit-playsinline` 避免被系统强制弹出全屏。 |
+| **360 浏览器**（极速 X / 安全浏览器） | `dash_url`（Shaka）或 `hls_url`（`hls.js`） | 完全支持（必留兜底） | 极速 X 新核视硬解支持；老版安全浏览器 Chromium 86 不支持 | 1）内网 IP 访问易回退 IE/Trident 兼容核，业务页 `<head>` 顶部须声明强制极速核 `<meta>`（见下方）；<br>2）`<video>` 建议添加 `disablePictureInPicture controlsList="nodownload"` 避免 360 视频悬浮窗/嗅探抢占控制栏；<br>3）前端脚本保持 ES2020 语法兼容，避免破坏安全浏览器 Chromium 86。 |
+| **Android / iOS 原生 App** | Android：`ExoPlayer / Media3`（DASH / HLS）<br>iOS：`AVPlayer`（`hls_url`） | 完全支持 | 支持（依赖设备硬解） | 直接透传 `POST /api/play` 返回的短期 `dash_url` / `hls_url` / `direct_url`，端侧无需保存 S3 AK/SK。 |
+
+### 4.1 业务页 360 极速模式与 `<video>` 推荐声明
+
+```html
+<!-- 置于业务页面 <head> 顶部，防止 360 浏览器访问内网 IP 时回退 IE/Trident 内核 -->
+<meta name="renderer" content="webkit" />
+<meta name="force-rendering" content="webkit" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
+
+<!-- 播放器元素推荐属性（兼容 iOS 内联播放、微信 X5 及抑制 360 悬浮嗅探干扰） -->
+<video controls playsinline webkit-playsinline x5-playsinline disablePictureInPicture controlsList="nodownload"></video>
+```
+
+> **存量历史视频说明**：网关 `/api/p/{token}/*` 保持纯二进制透传。`.m4s` 的 `Content-Type: video/mp4` 在代理层统一覆写，对存量对象**立即生效**；历史已转码的 `.m3u8` 若在 Safari 下因旧版 `#EXT-X-VERSION:6` 出现异常，可对该对象带 `"force": true` 重新调用一次 `POST /api/transcode` 刷新清单。
+
+---
+
+## 5. 部署拓扑与生产建议
+
+### 5.1 测试集群高可用部署（全节点已滚动热更新至 `v3.2`，旧服务不动）
 - **旧服务（不动）**：`10.19.1.93:8080`（`/opt/s3-stream-media`）、`10.19.1.93:7000`（现有 SeaweedFS S3 LB）
 - **Nginx LB 入口**：`10.19.1.92:8088`、`10.19.1.93:8088`（`keepalived` / VIP `10.19.1.99` 已按要求关闭停用）
 - **共享 PostgreSQL**：`10.19.1.91:5432`（库名 `vod`）
@@ -111,7 +140,7 @@ flowchart LR
 - **双节点弹性 Worker（`--role=worker`，`v3.2`）**：`10.19.1.92:8095`（`worker-92`）、`10.19.1.93:8095`（`worker-93`）
 - **高可用与热更新验收报告**：详见 [HA-ACCEPTANCE-REPORT.md](HA-ACCEPTANCE-REPORT.md) 与 [scripts/ha_chaos_test.mjs](../scripts/ha_chaos_test.mjs)。
 
-### 4.2 生产集群建议（40C / 126GB × 8→16 物理机）
+### 5.2 生产集群建议（40C / 126GB × 8→16 物理机）
 - **入口层**：通过企业 HTTPS SLB / Nginx（TLS 1.2+，对 `/api/p/` 关闭访问日志、限制 `/metrics` 仅监控网段拉取、配置 `limit_req/limit_conn`）转发至无状态 API 集群。
 - **网关层**：2~3 台 `--role=api`（生产配置 `DOCS_ENABLED=false`、明确 `CORS_ALLOWED_ORIGINS`、`PUBLIC_BASE_URL=https://...`、PG 启用 `sslmode=verify-full`）。
 - **Worker 层**：8→16 台 `--role=worker`，每台 `CPUQuota=1600%`、`MemoryMax=16G`（EL8+）/ `MemoryLimit=16G`（EL7）、`TRANSCODE_CONCURRENCY=2`、`FFMPEG_THREADS=6`；**注意**：`/dev/shm` tmpfs 计入 cgroup 内存限额，若存在 >1h 的 4K 长视频转码，建议将 `TRANSCODE_TMP_DIR` 指向本地高速 NVMe 盘而非 `/dev/shm`。

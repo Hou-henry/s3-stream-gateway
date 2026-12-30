@@ -2,8 +2,11 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
+  <meta name="renderer" content="webkit" />
+  <meta name="force-rendering" content="webkit" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>S3 Stream Gateway (v3.0 HA) — 高可用解耦架构图</title>
+  <title>S3 Stream Gateway (v3.2 HA) — 高可用解耦架构图</title>
   <style>
     :root {
       --bg: #0b0e14; --card: #121722; --surface2: #181f2e; --border: rgba(255,255,255,0.12);
@@ -47,7 +50,7 @@
   <div class="wrap">
     <div class="head">
       <div>
-        <h1>S3 Stream Gateway (v3.0 HA) — 高可用解耦架构图</h1>
+        <h1>S3 Stream Gateway (v3.2 HA) — 高可用解耦架构图</h1>
         <div class="sub">无状态 API 网关多活 + 弹性转码 Worker 集群 + PostgreSQL FOR UPDATE SKIP LOCKED + SeaweedFS S3</div>
       </div>
       <button class="btn" id="theme-btn">切换浅色</button>
@@ -56,7 +59,7 @@
     <div class="panel">
       <div class="toolbar">
         <div class="tabs">
-          <button class="btn mode-btn" data-mode="all">① v3.0 高可用全景</button>
+          <button class="btn mode-btn" data-mode="all">① v3.2 高可用全景</button>
           <button class="btn mode-btn" data-mode="job">② PG 抢单与故障转移</button>
           <button class="btn mode-btn" data-mode="play">③ 双活播放数据流</button>
           <button class="btn mode-btn" data-mode="upgrade">④ 零中断滚动发版</button>
@@ -69,7 +72,7 @@
       </div>
 
       <div class="canvas">
-        <svg viewBox="0 0 1020 342" aria-label="S3 Stream Gateway v3.0 高可用解耦架构图">
+        <svg viewBox="0 0 1020 342" aria-label="S3 Stream Gateway v3.2 高可用解耦架构图">
           <defs>
             <marker id="m-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c1)" /></marker>
             <marker id="m-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--c2)" /></marker>
@@ -223,7 +226,7 @@
           { d: "M 343 64 L 343 16 L 913 16 L 913 62", c: "var(--c2)", m: "m-c2", lbl: "IAM 校验 · 懒探测 · CMAF 令牌代理拉 .m4s", lx: 628, ly: 16, w: 288 },
           { d: "M 98 284 L 98 318 L 913 318 L 913 286", c: "var(--c1)", m: "m-c1", lbl: "原画直通 (direct_url)：终端拿 Presigned GET 直连 SeaweedFS (HTTP 206，不过网关)", lx: 506, ly: 318, w: 516 }
         ],
-        caption: "v3.0 高可用解耦全景（2 台无状态 API 网关 + 2 台弹性 Worker 共享 PostgreSQL）：零 Redis/MQ，可线性横向扩展至 16 台物理机。点击任意模块看详情。"
+        caption: "v3.2 高可用解耦全景（2 台无状态 API 网关 + 2 台弹性 Worker 共享 PostgreSQL）：零 Redis/MQ，可线性横向扩展至 16 台物理机。点击任意模块看详情。"
       },
       job: {
         active: ["n-clients","n-lb","n-api-1","n-db","n-wk-1","n-wk-2","n-s3-data"],

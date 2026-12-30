@@ -214,8 +214,24 @@ func TestDocsAndShakaAssets(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/docs", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/docs/shaka-player.compiled.js") {
+	html := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(html, "/docs/shaka-player.compiled.js") {
 		t.Fatalf("GET /docs unexpected status=%d len=%d", rec.Code, rec.Body.Len())
+	}
+	if xua := rec.Header().Get("X-UA-Compatible"); xua != "IE=edge,chrome=1" {
+		t.Fatalf("GET /docs expected X-UA-Compatible=IE=edge,chrome=1, got %q", xua)
+	}
+	for _, needle := range []string{
+		`<meta name="renderer" content="webkit" />`,
+		`<meta name="force-rendering" content="webkit" />`,
+		`disablePictureInPicture`,
+		`controlsList="nodownload"`,
+		`id="compat-banner"`,
+		`id="browser-matrix"`,
+	} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("GET /docs missing expected browser-compat fragment %q", needle)
+		}
 	}
 
 	recJS := httptest.NewRecorder()
@@ -616,14 +632,14 @@ func TestHTTPDataPlaneSecurityHeadersHEADAndRange(t *testing.T) {
 		t.Fatalf("expected 0 S3 calls for blocked .html extension, got get=%d head=%d", getCalls.Load(), headCalls.Load())
 	}
 
-	// 2. .m4s segment must ignore malicious S3 text/html Content-Type and force video/iso.segment + nosniff + sandbox + 1y immutable
+	// 2. .m4s segment must ignore malicious S3 text/html Content-Type and force video/mp4 + nosniff + sandbox + 1y immutable
 	recSeg := httptest.NewRecorder()
 	h.ServeHTTP(recSeg, httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/r_abc123/seg-1.m4s", nil))
 	if recSeg.Code != http.StatusOK {
 		t.Fatalf("GET .m4s status=%d", recSeg.Code)
 	}
-	if ct := recSeg.Header().Get("Content-Type"); ct != "video/iso.segment" {
-		t.Fatalf("expected forced video/iso.segment, got %q", ct)
+	if ct := recSeg.Header().Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("expected forced video/mp4, got %q", ct)
 	}
 	if recSeg.Header().Get("X-Content-Type-Options") != "nosniff" || recSeg.Header().Get("Content-Security-Policy") != "sandbox" {
 		t.Fatalf("missing security headers: nosniff=%q csp=%q", recSeg.Header().Get("X-Content-Type-Options"), recSeg.Header().Get("Content-Security-Policy"))
@@ -1246,5 +1262,113 @@ func TestProbeNegCacheRateLimitQuotaMetricsAndRedactedLogs(t *testing.T) {
 	obsH.ServeHTTP(httptest.NewRecorder(), rLog)
 	if strings.Contains(logged, "SUPERSECRETTOKEN12345") || strings.Contains(logged, "RAW_ACCESS_KEY_NEVER_LOG") || !strings.Contains(logged, "/api/p/[redacted]/cmaf/seg.m4s") {
 		t.Fatalf("access log leaked token/AK or did not redact properly: %s", logged)
+	}
+}
+
+func TestNormalizeHLSManifestsAndMime(t *testing.T) {
+	// 1. Verify .m4s MIME uses video/mp4 for Safari / AVFoundation compatibility
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"init-stream0.m4s", "video/mp4"},
+		{"chunk-stream0-00001.m4s", "video/mp4"},
+		{"demo.mp4", "video/mp4"},
+		{"master.m3u8", "application/vnd.apple.mpegurl"},
+		{"manifest.mpd", "application/dash+xml"},
+	} {
+		if got := mimeForDerived(tc.name); got != tc.want {
+			t.Fatalf("mimeForDerived(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Verify FFmpeg CMAF HLS manifests are upgraded to Safari-compliant RFC 8216 tags
+	dir := t.TempDir()
+	masterOrig := strings.Join([]string{
+		"#EXTM3U",
+		"#EXT-X-VERSION:7",
+		`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="group_A1",NAME="audio_1",DEFAULT=YES,CHANNELS="2",URI="media_1.m3u8"`,
+		`#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="hvc1,mp4a.40.2",AUDIO="group_A1"`,
+		"media_0.m3u8",
+		"",
+	}, "\n")
+	mediaOrig := strings.Join([]string{
+		"#EXTM3U",
+		"#EXT-X-VERSION:6",
+		"#EXT-X-TARGETDURATION:4",
+		"#EXT-X-MEDIA-SEQUENCE:0",
+		`#EXT-X-MAP:URI="init-stream0.m4s"`,
+		"#EXTINF:4.000000,",
+		"chunk-stream0-00001.m4s",
+		"#EXT-X-ENDLIST",
+		"",
+	}, "\n")
+	tsMediaOrig := strings.Join([]string{
+		"#EXTM3U",
+		"#EXT-X-VERSION:3",
+		"#EXT-X-TARGETDURATION:4",
+		"#EXTINF:4.0,",
+		"seg0.ts",
+		"#EXT-X-ENDLIST",
+		"",
+	}, "\n")
+
+	if err := os.WriteFile(filepath.Join(dir, "master.m3u8"), []byte(masterOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "media_0.m3u8"), []byte(mediaOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "legacy_ts.m3u8"), []byte(tsMediaOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	normalizeHEVCManifests(dir)
+	normalizeHLSManifests(dir)
+
+	master1, err := os.ReadFile(filepath.Join(dir, "master.m3u8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mStr := string(master1)
+	if !strings.Contains(mStr, "#EXT-X-INDEPENDENT-SEGMENTS\n") {
+		t.Fatalf("master.m3u8 missing #EXT-X-INDEPENDENT-SEGMENTS:\n%s", mStr)
+	}
+	if !strings.Contains(mStr, "DEFAULT=YES,AUTOSELECT=YES") {
+		t.Fatalf("master.m3u8 missing AUTOSELECT=YES on default audio:\n%s", mStr)
+	}
+	if !strings.Contains(mStr, `CODECS="hvc1.1.6.L120.90,mp4a.40.2"`) {
+		t.Fatalf("master.m3u8 missing normalized HEVC CODECS:\n%s", mStr)
+	}
+
+	media1, err := os.ReadFile(filepath.Join(dir, "media_0.m3u8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pStr := string(media1)
+	if !strings.Contains(pStr, "#EXT-X-VERSION:7\n") || strings.Contains(pStr, "#EXT-X-VERSION:6") {
+		t.Fatalf("media_0.m3u8 did not upgrade version to 7:\n%s", pStr)
+	}
+	if !strings.Contains(pStr, "#EXT-X-PLAYLIST-TYPE:VOD\n") {
+		t.Fatalf("media_0.m3u8 missing #EXT-X-PLAYLIST-TYPE:VOD:\n%s", pStr)
+	}
+
+	ts1, err := os.ReadFile(filepath.Join(dir, "legacy_ts.m3u8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ts1), "#EXT-X-VERSION:3\n") || !strings.Contains(string(ts1), "#EXT-X-PLAYLIST-TYPE:VOD\n") {
+		t.Fatalf("non-fMP4 playlist should preserve version 3 and add VOD:\n%s", string(ts1))
+	}
+
+	// 3. Idempotency: running normalizeHLSManifests again produces identical bytes
+	normalizeHLSManifests(dir)
+	master2, _ := os.ReadFile(filepath.Join(dir, "master.m3u8"))
+	media2, _ := os.ReadFile(filepath.Join(dir, "media_0.m3u8"))
+	if string(master2) != mStr {
+		t.Fatalf("master.m3u8 normalization is not idempotent:\nfirst:\n%s\nsecond:\n%s", mStr, string(master2))
+	}
+	if string(media2) != pStr {
+		t.Fatalf("media_0.m3u8 normalization is not idempotent:\nfirst:\n%s\nsecond:\n%s", pStr, string(media2))
 	}
 }
