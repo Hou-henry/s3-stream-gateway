@@ -113,7 +113,7 @@ flowchart TB
    - 满足原生播放条件的 MP4（8-bit `h264` + `aac/mp3/opus`）或 WebM（`vp8/vp9/av1` + `opus/vorbis`）在未指定转码流时，返回 `S3_PUBLIC_ENDPOINT` 签发的短期 Presigned GET，终端 `<video>` 直连 S3（HTTP `206`），零视频带宽消耗网关。
 2. **CMAF 自适应码率路径（`dash_url` / `hls_url`，经无状态网关代理）**：
    - 网关签发无状态令牌路径 `/api/p/{token}/{mode}/r_<rev>/manifest.mpd`，任意 API 节点内存解密后直接拉取内网 S3 分片并 `io.Copy` 转发（`HEAD` 走轻量的 `HeadObject`）。
-   - **纵深安全边界**：严格放行白名单后缀（`.mpd/.m3u8/.m4s/.mp4/.vtt/.jpg/.jpeg`，其余直接返回 `404` 不触 S3），**绝不信任 S3 对象 `Content-Type`**，强制下发网关 MIME + `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`，彻底阻断租户上传 HTML 导致的同源存储型 XSS。
+   - **纵深安全边界**：严格放行白名单后缀（`.mpd/.m3u8/.m4s/.mp4/.vtt/.jpg/.jpeg`，其余直接返回 `404` 不触 S3），**绝不信任 S3 对象 `Content-Type`**，强制下发网关 MIME + `X-Content-Type-Options: nosniff` + 禁脚本 CSP（`default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`），既彻底阻断同源存储型 XSS，又避免 `sandbox` 破坏浏览器直接打开 `video/mp4` / `master.m3u8` 媒体页。
    - **分层缓存策略**：不可变分片（`.m4s/.jpg/.vtt`）下发 `Cache-Control: public, max-age=31536000, immutable`（配合独立版本子目录 `r_<rev>/` 彻底无缓存冲突），清单（`.mpd/.m3u8`）下发 `Cache-Control: public, max-age=300`。
 
 ### 3.4 HKDF-SHA256 多密钥环 + AAD 域分离安全模型（[token.go](../internal/gateway/token.go)）

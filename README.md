@@ -14,7 +14,7 @@
   - **并发防重**：`transcode_jobs` 局部唯一索引 `active_key` 从数据库内核层面保证同一 `(bucket, etag, mode)` 最多 1 条活跃任务。
   - **心跳租约 + Fencing 防脑裂**：Worker 每 10s 续期租约（默认 45s），心跳持续 DB 失联超租约时自动熔断自停；`HeartbeatJob` / `CompleteJob` / `FailJob` 全部以 `(id, worker_id, attempt, status='running')` 强条件更新，彻底杜绝同节点多槽位失锁误写；源对象转码前后校验 ETag 防同名覆盖错配。
   - **零中断滚动发版与版本化延迟 GC**：API 节点 LB 摘流滚动升级；Worker 收到 `SIGTERM` 优雅排空（`JOB_EXEC_TIMEOUT=4h` 与 `DRAIN_TIMEOUT=30m` 解耦）；产物写入不可变版本子目录 `{mode}/{rev}/`，先传分片后传清单，切换 DB 指向后再延迟 `OLD_REV_GC_DELAY=10m`（2 倍清单缓存）异步回收旧版。
-  - **纵深安全、防 SSRF 与多密钥轮换**：主密钥强制 ≥32 字符并经 **HKDF-SHA256** 派生双独立子密钥 + 双 AAD；支持 `PLAY_TOKEN_SECRETS=k2:...,k1:...` 多密钥环零停机轮换与 `MAX_PLAY_TTL` 上限；`ffprobe` / `ffmpeg` 强制协议与容器白名单（防恶意 HLS/concat SSRF）；`DELETE /api/derived` 与 `POST /api/transcode` 先校验 S3 写/删权限再操作 DB/队列；数据面扩展名白名单 + 强制 MIME + `nosniff` + `CSP: sandbox`；内置按 AK 限流、单租户转码配额、`ffprobe` 并发上限与 60s 负缓存。
+  - **纵深安全、防 SSRF 与多密钥轮换**：主密钥强制 ≥32 字符并经 **HKDF-SHA256** 派生双独立子密钥 + 双 AAD；支持 `PLAY_TOKEN_SECRETS=k2:...,k1:...` 多密钥环零停机轮换与 `MAX_PLAY_TTL` 上限；`ffprobe` / `ffmpeg` 强制协议与容器白名单（防恶意 HLS/concat SSRF）；`DELETE /api/derived` 与 `POST /api/transcode` 先校验 S3 写/删权限再操作 DB/队列；数据面扩展名白名单 + 强制 MIME + `nosniff` + 禁脚本 CSP（`default-src 'none'; media-src 'self'...`）；内置按 AK 限流、单租户转码配额、`ffprobe` 并发上限与 60s 负缓存。
   - **内置可观测性与 CI**：零依赖 Prometheus `/metrics`（API & Worker 均支持）、自动脱敏 `/api/p/[redacted]/...` 的结构化 JSON 访问日志与 `X-Request-ID`，配套 GitHub Actions CI（Go `1.27.5`、真实 Postgres 16 队列并发测试、`-race`、`staticcheck`、`govulncheck` 0 漏洞）。
 - **多编码共存 + 自由分辨率选择**：
   - 支持 **`h264`**、**`h265`**（省 ~35% 码率 + RFC 6381 `hvc1.1.6.L120.90`）与 **`remux`**（无损封装，仅原画）分目录共存（`cmaf/`、`cmaf_h265/`、`cmaf_remux/`）。
@@ -79,4 +79,4 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin
 | `POST /api/transcode/status` | 查询转码进度（任何网关节点可读实时进度与执行中的 `worker_id`） |
 | `DELETE /api/derived` | 先验证 S3 删除/写权限再操作 DB：清理 `{bucket}/.stream-media/{etag}/`（`all` 或单一编码）并取消该编码活跃任务 |
 | `POST /api/progress` | 按 `viewer_id` 保存终端用户观看断点 |
-| `GET/HEAD /api/p/{token}/{path...}` | 无状态 CMAF / 字幕 / 封面数据面（后缀白名单 + 强制 MIME + `nosniff` + `CSP: sandbox`，全网关节点通用） |
+| `GET/HEAD /api/p/{token}/{path...}` | 无状态 CMAF / 字幕 / 封面数据面（后缀白名单 + 强制 MIME + `nosniff` + 禁脚本 CSP，全网关节点通用） |

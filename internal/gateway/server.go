@@ -1085,6 +1085,8 @@ func isAllowedDerivedPath(subPath string) bool {
 	}
 }
 
+const derivedMediaCSP = "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+
 func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.PathValue("token"))
 	subPath := strings.TrimPrefix(path.Clean("/"+r.PathValue("path")), "/")
@@ -1117,7 +1119,9 @@ func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 		// Always enforce gateway MIME type (never trust S3 object Content-Type metadata)
 		w.Header().Set("Content-Type", mimeForDerived(subPath))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "sandbox")
+		// Block all script execution without using "sandbox" (which turns direct MediaDocument navigation
+		// of video/mp4 or master.m3u8 into an opaque null origin and triggers sandboxed frame errors).
+		w.Header().Set("Content-Security-Policy", derivedMediaCSP)
 		w.Header().Set("Accept-Ranges", "bytes")
 		if ext == ".m4s" || ext == ".jpg" || ext == ".jpeg" || ext == ".vtt" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")

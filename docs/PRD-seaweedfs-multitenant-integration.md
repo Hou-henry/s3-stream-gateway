@@ -6,7 +6,7 @@
 | **核心定位** | 在现有 SeaweedFS S3 之上旁路部署高可用流媒体服务（单一零 CGO Go 二进制 `--role=api\|worker\|all`，约 17 MB） |
 | **已有系统改动量** | **自研控制台前端 0 改动、自研控制台后端 0 改动、SeaweedFS 存储内核 0 改动** |
 | **外部依赖** | 复用现有 **PostgreSQL 12+**（仅 3 张小表兼作元数据与分布式队列）；**零 Redis、零 RabbitMQ/Kafka、零外网 CDN** |
-| **权限与安全模型** | 管理接口由业务方后端带自有 S3 `AK/SK` 直调（写/删操作先校验 S3 写权限再改 DB/入队）；播放令牌与任务凭据采用 **HKDF-SHA256 双子密钥 + 双 AAD** AES-256-GCM 隔离，支持 `PLAY_TOKEN_SECRETS` 多 `kid` 零停机轮换与 `MAX_PLAY_TTL`（默认 4h）封顶；FFmpeg/ffprobe 强制协议与容器白名单防 SSRF；数据面后缀白名单 + `nosniff` + `CSP: sandbox` 防存储型 XSS |
+| **权限与安全模型** | 管理接口由业务方后端带自有 S3 `AK/SK` 直调（写/删操作先校验 S3 写权限再改 DB/入队）；播放令牌与任务凭据采用 **HKDF-SHA256 双子密钥 + 双 AAD** AES-256-GCM 隔离，支持 `PLAY_TOKEN_SECRETS` 多 `kid` 零停机轮换与 `MAX_PLAY_TTL`（默认 4h）封顶；FFmpeg/ffprobe 强制协议与容器白名单防 SSRF；数据面后缀白名单 + `nosniff` + 禁脚本 CSP（`default-src 'none'; media-src 'self'...`）防存储型 XSS |
 | **高可用与扩展性** | API 网关彻底无状态（多活任意扩）；Worker 持久层无状态（`FOR UPDATE SKIP LOCKED` 抢单 + `(id, worker_id, attempt, status='running')` 强 fencing + 心跳失联自我熔断 + `SIGTERM` 优雅排空，8→16 台 40C 物理机线性扩展） |
 | **视频流路径** | **原画直通 (`direct_url`) 直连 S3 LB（HTTP 206，不过网关）**；**CMAF 流 (`dash_url / hls_url`) 经任意无状态网关 `/api/p/{token}/*` 代理转发**（不可变分片 1 年 `immutable` + 版本化子目录，清单 `max-age=300`） |
 
@@ -97,7 +97,7 @@ flowchart LR
 | `POST /api/transcode/status` | 查询实时进度与执行中 `worker_id` + 全量 `streams` | 入：`{ bucket, object_key, mode? }` |
 | `DELETE /api/derived` | 先验 S3 删除/写权限再改 DB：清理 `.stream-media/{etag}/` 并取消活跃任务 | 入：`{ bucket, object_key?, etag?, mode?: "all"\|"h264"\|"h265"\|"remux" }` |
 | `POST /api/progress` | 按 `viewer_id` 保存观看断点 | 入：`{ bucket, object_key, viewer_id?, position, duration }` |
-| `GET/HEAD /api/p/{token}/{path...}` | 终端无状态 CMAF / 字幕 / 封面数据面（后缀白名单 + `nosniff` + `CSP: sandbox`） | 分片 `1y immutable`、清单 `300s` |
+| `GET/HEAD /api/p/{token}/{path...}` | 终端无状态 CMAF / 字幕 / 封面数据面（后缀白名单 + `nosniff` + 禁脚本 CSP） | 分片 `1y immutable`、清单 `300s` |
 
 ---
 

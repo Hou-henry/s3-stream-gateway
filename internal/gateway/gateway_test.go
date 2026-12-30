@@ -632,7 +632,7 @@ func TestHTTPDataPlaneSecurityHeadersHEADAndRange(t *testing.T) {
 		t.Fatalf("expected 0 S3 calls for blocked .html extension, got get=%d head=%d", getCalls.Load(), headCalls.Load())
 	}
 
-	// 2. .m4s segment must ignore malicious S3 text/html Content-Type and force video/mp4 + nosniff + sandbox + 1y immutable
+	// 2. .m4s segment must ignore malicious S3 text/html Content-Type and force video/mp4 + nosniff + strict non-sandbox CSP + 1y immutable
 	recSeg := httptest.NewRecorder()
 	h.ServeHTTP(recSeg, httptest.NewRequest(http.MethodGet, "/api/p/"+tok+"/cmaf/r_abc123/seg-1.m4s", nil))
 	if recSeg.Code != http.StatusOK {
@@ -641,7 +641,7 @@ func TestHTTPDataPlaneSecurityHeadersHEADAndRange(t *testing.T) {
 	if ct := recSeg.Header().Get("Content-Type"); ct != "video/mp4" {
 		t.Fatalf("expected forced video/mp4, got %q", ct)
 	}
-	if recSeg.Header().Get("X-Content-Type-Options") != "nosniff" || recSeg.Header().Get("Content-Security-Policy") != "sandbox" {
+	if recSeg.Header().Get("X-Content-Type-Options") != "nosniff" || recSeg.Header().Get("Content-Security-Policy") != derivedMediaCSP {
 		t.Fatalf("missing security headers: nosniff=%q csp=%q", recSeg.Header().Get("X-Content-Type-Options"), recSeg.Header().Get("Content-Security-Policy"))
 	}
 	if cc := recSeg.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
